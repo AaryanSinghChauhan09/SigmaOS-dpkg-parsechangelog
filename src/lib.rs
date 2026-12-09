@@ -56,13 +56,18 @@ fn parse_header(line: &str) -> Result<(String, String, String, BTreeMap<String, 
     let line = line.trim_end();
     let open = line.find('(').ok_or("missing '(' after package name")?;
     let package = line[..open].trim().to_string();
-    if package.is_empty() {
-        return Err("empty package name".into());
+    if package.is_empty() || package.contains(char::is_whitespace) {
+        return Err("bad package name".into());
     }
     let close = line[open..].find(')').ok_or("missing ')' after version")? + open;
     let version = line[open + 1..close].trim().to_string();
     if version.is_empty() {
         return Err("empty version".into());
+    }
+    // Debian versions always begin with a digit — rejects bullet and
+    // prose lines that happen to contain parentheses
+    if !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return Err("version must start with a digit".into());
     }
     let rest = line[close + 1..].trim();
     let (dist_part, semi_fields) = match rest.split_once(';') {
@@ -151,6 +156,14 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
                     continue;
                 }
                 // Non-indented line after trailer: end of entry.
+                i -= 1;
+                break;
+            }
+
+            // A column-0 line that parses as a header begins the next
+            // entry — required for entries lacking a `-- ` trailer,
+            // which would otherwise swallow the header as a change.
+            if !raw.starts_with(' ') && !raw.starts_with('\t') && parse_header(trimmed).is_ok() {
                 i -= 1;
                 break;
             }
@@ -432,6 +445,28 @@ mod tests {
         assert!(j.contains("\"package\": \"hello\""));
         assert!(j.contains("\"urgency\": \"medium\""));
         assert!(j.trim_end().ends_with(']'));
+    }
+
+    #[test]
+    fn trailerless_entry_still_terminates() {
+        // an entry without a `-- ` trailer must end at the next header,
+        // not swallow it as a change bullet
+        let text = "pkg (2.0-1) unstable; urgency=high\n\n  * big change\n\npkg (1.0-1) oldstable; urgency=low\n\n  * first\n\n -- A <a@b.c>  Mon, 01 Jan 2024 00:00:00 +0000\n";
+        let e = parse_changelog(text).unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].version, "2.0-1");
+        assert_eq!(e[0].changes, vec!["big change"]);
+        assert_eq!(e[1].version, "1.0-1");
+    }
+
+    #[test]
+    fn paren_prose_is_not_a_header() {
+        // bullet/prose lines with parens must not be mistaken for the
+        // next entry's header
+        let text = "pkg (1.0-1) unstable\n\n  * fix crash(foo) here.\n  * update(bar) docs.\n\n -- A <a@b.c>  Mon, 01 Jan 2024 00:00:00 +0000\n";
+        let e = parse_changelog(text).unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].changes.len(), 2);
     }
 
     #[test]
