@@ -13,7 +13,7 @@
 //! ```
 //! Entries are separated by blank lines; `-- ` lines close an entry.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,10 +23,13 @@ pub struct ChangelogEntry {
     pub distribution: String,
     pub urgency: Option<String>,
     /// Extra header fields found between the header line and the first
-    /// blank line or `* ` bullet (e.g. `bug`, custom fields).
-    pub fields: BTreeMap<String, String>,
+    /// blank line or `* ` bullet, in file order (e.g. `bug`, `Closes`).
+    pub fields: Vec<(String, String)>,
     /// Change bullets — `* ` markers stripped, continuation lines joined.
     pub changes: Vec<String>,
+    /// Raw stanza lines (header + body, no trailer, no trailing blanks)
+    /// — the source of the deb822 `Changes:` field.
+    pub stanza: Vec<String>,
     /// Trailer after `-- `, verbatim (maintainer + date).
     pub trailer: Option<String>,
     /// Maintainer name+email parsed from the trailer.
@@ -35,6 +38,16 @@ pub struct ChangelogEntry {
     pub date: Option<String>,
     /// Unix timestamp computed from the trailer date.
     pub timestamp: Option<i64>,
+}
+
+impl ChangelogEntry {
+    /// Look up a parsed header field by name (case-insensitive).
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +63,12 @@ impl fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-/// Parse the header line: `pkg (version) distribution[; key=value ...]`.
-/// Returns (package, version, distribution, extra fields).
-fn parse_header(line: &str) -> Result<(String, String, String, BTreeMap<String, String>), String> {
+/// Parse the header line: `pkg (version) distribution[; attrs ...]`.
+/// Returns (package, version, distribution, urgency). Real
+/// dpkg-parsechangelog recognizes only `urgency=` among `;` attributes
+/// (value = non-whitespace run, so `urgency=low; foo=bar` yields `low;`)
+/// and drops everything else.
+fn parse_header(line: &str) -> Result<(String, String, String, Option<String>), String> {
     let line = line.trim_end();
     let open = line.find('(').ok_or("missing '(' after package name")?;
     let package = line[..open].trim().to_string();
@@ -75,13 +91,20 @@ fn parse_header(line: &str) -> Result<(String, String, String, BTreeMap<String, 
         None => (rest, ""),
     };
     let distribution = dist_part.to_string();
-    let mut fields = BTreeMap::new();
-    for kv in semi_fields.split(';') {
-        if let Some((k, v)) = kv.split_once('=') {
-            fields.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    Ok((package, version, distribution, fields))
+    // Only `urgency=` is meaningful; its value runs to the next
+    // whitespace, so a trailing `;` stays attached (`low;`).
+    let urgency = semi_fields
+        .match_indices("urgency=")
+        .map(|(p, _)| p)
+        .find(|&p| p == 0 || matches!(semi_fields.as_bytes()[p - 1], b';' | b' ' | b'\t'))
+        .and_then(|p| {
+            semi_fields[p + "urgency=".len()..]
+                .split_whitespace()
+                .next()
+                .map(str::to_string)
+        })
+        .filter(|s| !s.is_empty());
+    Ok((package, version, distribution, urgency))
 }
 
 /// Parse a full Debian changelog into entries, newest first.
@@ -99,7 +122,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
             break;
         }
         let header_line = i + 1;
-        let mut header = parse_header(lines[i]).map_err(|m| ParseError {
+        let header = parse_header(lines[i]).map_err(|m| ParseError {
             line: header_line,
             message: m,
         })?;
@@ -109,9 +132,10 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
             package: header.0,
             version: header.1,
             distribution: header.2,
-            urgency: header.3.remove("urgency"),
-            fields: header.3,
+            urgency: header.3,
+            fields: Vec::new(),
             changes: Vec::new(),
+            stanza: vec![lines[i - 1].trim_end().to_string()],
             trailer: None,
             maintainer: None,
             date: None,
@@ -133,6 +157,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
 
             if trimmed.trim().is_empty() {
                 seen_blank = true;
+                entry.stanza.push(String::new());
                 // Blank ends the current bullet; keep scanning (entries may
                 // have multiple paragraphs of bullets).
                 if let Some(b) = current_bullet.take() {
@@ -168,6 +193,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
                 break;
             }
 
+            entry.stanza.push(trimmed.to_string());
             let body_start = trimmed.trim_start();
             if let Some(bullet) = body_start.strip_prefix("* ") {
                 if let Some(b) = current_bullet.take() {
@@ -201,7 +227,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                     && !seen_blank
                 {
-                    entry.fields.insert(k.to_string(), v.trim().to_string());
+                    push_field(&mut entry.fields, k, v.trim());
                     continue;
                 }
             }
@@ -212,11 +238,14 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
                     && k.chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 {
-                    entry.fields.insert(k.to_string(), v.to_string());
+                    push_field(&mut entry.fields, k, v);
                     continue;
                 }
             }
             // Unrecognized indented line — skip.
+        }
+        while entry.stanza.last().is_some_and(|l| l.trim().is_empty()) {
+            entry.stanza.pop();
         }
         if let Some(b) = current_bullet.take() {
             entry.changes.push(b);
@@ -233,6 +262,34 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
     }
 
     Ok(entries)
+}
+
+/// Record a parsed header field. Real dpkg-parsechangelog recognizes
+/// only `Closes:` among changelog header fields: the name is canonicalized
+/// to `Closes`, `#`-prefixed bug numbers are stripped, comma/space
+/// separated values merge into one space-separated list, and duplicates
+/// are dropped. All other fields stay in the stanza/`Changes:` only.
+fn push_field(fields: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if !key.eq_ignore_ascii_case("closes") {
+        return;
+    }
+    let tokens: Vec<&str> = value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|t| t.trim_start_matches('#'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if let Some((_, existing)) = fields.iter_mut().find(|(k, _)| k == "Closes") {
+        for t in tokens {
+            if !existing.split_whitespace().any(|e| e == t) {
+                if !existing.is_empty() {
+                    existing.push(' ');
+                }
+                existing.push_str(t);
+            }
+        }
+    } else {
+        fields.push(("Closes".to_string(), tokens.join(" ")));
+    }
 }
 
 /// Parse a `-- ` trailer: `Name <email>  Day Mon DD HH:MM:SS YYYY +ZZZZ`.
@@ -407,6 +464,216 @@ pub fn to_json(entries: &[ChangelogEntry]) -> String {
     out
 }
 
+// ---------- Debian version comparison (dpkg policy §5.6.12) ----------
+
+/// Compare two Debian versions: `[epoch:]upstream[-revision]`.
+/// Unparseable input compares as the empty version.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    fn split(v: &str) -> (u64, &str, &str) {
+        let v = v.trim();
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, r)) => (e.parse().unwrap_or(0), r),
+            None => (0, v),
+        };
+        match rest.rsplit_once('-') {
+            Some((u, r)) => (epoch, u, r),
+            None => (epoch, rest, ""),
+        }
+    }
+    let (ea, ua, ra) = split(a);
+    let (eb, ub, rb) = split(b);
+    ea.cmp(&eb)
+        .then_with(|| verrevcmp(ua, ub))
+        .then_with(|| verrevcmp(ra, rb))
+}
+
+/// Debian verrevcmp (dpkg `verrevcmp.c`): `~` sorts before everything
+/// incl. end-of-string; non-alphanumerics sort after alphanumerics;
+/// digit runs compare numerically after leading-zero stripping.
+fn verrevcmp(a: &str, b: &str) -> Ordering {
+    use Ordering::*;
+    // order(): NUL→0, '~'→-1, alnum→ASCII, other→ASCII+256.
+    fn order(c: u8) -> i32 {
+        match c {
+            0 => 0,
+            b'~' => -1,
+            c if c.is_ascii_alphanumeric() => c as i32,
+            c => c as i32 + 256,
+        }
+    }
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let mut first_diff = 0i32;
+        // Non-digit portions, char by char (digits compare via order()).
+        while a.first().is_some_and(|c| !c.is_ascii_digit())
+            || b.first().is_some_and(|c| !c.is_ascii_digit())
+        {
+            let ac = order(*a.first().unwrap_or(&0));
+            let bc = order(*b.first().unwrap_or(&0));
+            if ac != bc {
+                return if ac < bc { Less } else { Greater };
+            }
+            if !a.is_empty() {
+                a = &a[1..];
+            }
+            if !b.is_empty() {
+                b = &b[1..];
+            }
+        }
+        // Skip leading zeros, then compare digit runs: first differing
+        // digit decides; a longer remaining run is greater.
+        while a.first() == Some(&b'0') {
+            a = &a[1..];
+        }
+        while b.first() == Some(&b'0') {
+            b = &b[1..];
+        }
+        while a.first().is_some_and(u8::is_ascii_digit) && b.first().is_some_and(u8::is_ascii_digit)
+        {
+            if first_diff == 0 {
+                first_diff = *a.first().unwrap() as i32 - *b.first().unwrap() as i32;
+            }
+            a = &a[1..];
+            b = &b[1..];
+        }
+        if a.first().is_some_and(u8::is_ascii_digit) {
+            return Greater;
+        }
+        if b.first().is_some_and(u8::is_ascii_digit) {
+            return Less;
+        }
+        if first_diff != 0 {
+            return if first_diff < 0 { Less } else { Greater };
+        }
+        if a.is_empty() && b.is_empty() {
+            return Equal;
+        }
+    }
+}
+
+// ---------- deb822 output ----------
+
+/// The `Changes:` field value for a selection of entries, matching real
+/// dpkg-parsechangelog: leading newline, each stanza's lines verbatim
+/// with blank lines encoded as `.`, entries separated by a `.` line.
+pub fn changes_value(entries: &[ChangelogEntry]) -> String {
+    let mut v = String::from("\n");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            v.push_str("\n.\n");
+        }
+        for (j, line) in e.stanza.iter().enumerate() {
+            if j > 0 {
+                v.push('\n');
+            }
+            if line.trim().is_empty() {
+                v.push('.');
+            } else {
+                v.push_str(line);
+            }
+        }
+    }
+    v
+}
+
+/// Emit the metadata fields shared by `dpkg` and `rfc822` formats for
+/// one entry (no `Changes:` — caller appends it).
+fn push_metadata(out: &mut String, e: &ChangelogEntry) {
+    out.push_str("Source: ");
+    out.push_str(&e.package);
+    out.push('\n');
+    out.push_str("Version: ");
+    out.push_str(&e.version);
+    out.push('\n');
+    out.push_str("Distribution: ");
+    out.push_str(&e.distribution);
+    out.push('\n');
+    if let Some(u) = &e.urgency {
+        out.push_str("Urgency: ");
+        out.push_str(u);
+        out.push('\n');
+    }
+    if let Some(m) = &e.maintainer {
+        out.push_str("Maintainer: ");
+        out.push_str(m);
+        out.push('\n');
+    }
+    if let Some(t) = e.timestamp {
+        out.push_str("Timestamp: ");
+        out.push_str(&t.to_string());
+        out.push('\n');
+    }
+    if let Some(d) = &e.date {
+        out.push_str("Date: ");
+        out.push_str(d);
+        out.push('\n');
+    }
+    for (k, v) in &e.fields {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push('\n');
+    }
+}
+
+/// Append a `Changes:` deb822 field for `value` (a `changes_value`).
+fn push_changes_field(out: &mut String, value: &str) {
+    out.push_str("Changes:\n");
+    // value always begins with '\n'; every following line is a
+    // continuation prefixed with one space.
+    for line in value.split('\n').skip(1) {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
+/// `dpkg` output format (the default): a single stanza whose metadata
+/// comes from the first selected entry and whose `Changes:` field
+/// contains every selected entry's stanza.
+pub fn render_dpkg(entries: &[ChangelogEntry]) -> String {
+    let Some(first) = entries.first() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    push_metadata(&mut out, first);
+    push_changes_field(&mut out, &changes_value(entries));
+    out
+}
+
+/// `rfc822` output format: one stanza per selected entry.
+pub fn render_rfc822(entries: &[ChangelogEntry]) -> String {
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        push_metadata(&mut out, e);
+        push_changes_field(&mut out, &changes_value(std::slice::from_ref(e)));
+    }
+    out
+}
+
+/// Value of a named field across the selection, for `-S/--show-field`.
+/// Returns None for unknown fields (real prints nothing, exit 0).
+pub fn show_field(entries: &[ChangelogEntry], name: &str) -> Option<String> {
+    let lname = name.to_ascii_lowercase();
+    match lname.as_str() {
+        "source" => Some(entries.first()?.package.clone()),
+        "version" => Some(entries.first()?.version.clone()),
+        "distribution" => Some(entries.first()?.distribution.clone()),
+        "urgency" => Some(entries.first()?.urgency.clone()?),
+        "maintainer" => Some(entries.first()?.maintainer.clone()?),
+        "timestamp" => Some(entries.first()?.timestamp?.to_string()),
+        "date" => Some(entries.first()?.date.clone()?),
+        "changes" if !entries.is_empty() => Some(changes_value(entries)),
+        _ => entries
+            .first()
+            .and_then(|e| e.field(name))
+            .map(str::to_string),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +688,9 @@ mod tests {
         assert_eq!(e[0].version, "1.0-1");
         assert_eq!(e[0].distribution, "unstable");
         assert_eq!(e[0].urgency.as_deref(), Some("medium"));
-        assert_eq!(e[0].fields.get("bugs").map(String::as_str), Some("12345"));
+        // Only `Closes` is a recognized changelog field; `bugs=12345`
+        // stays in the stanza only, like real dpkg-parsechangelog.
+        assert_eq!(e[0].field("bugs"), None);
         assert_eq!(e[0].changes, vec!["initial release with details"]);
         assert!(e[0].trailer.as_deref().unwrap().contains("Jane Doe"));
         assert_eq!(e[1].version, "0.9-1");
@@ -473,6 +742,29 @@ mod tests {
     fn arrange_garbage_act_parse_assert_error() {
         assert!(parse_changelog("no parens here\n").is_err());
         assert!(parse_changelog("pkg () unstable\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn arrange_debian_versions_act_cmp_assert_dpkg_order() {
+        // Cases verified pair-for-pair against `dpkg --compare-versions`.
+        assert_eq!(compare_versions("1.0", "1.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1:1.0", "2.0"), Ordering::Greater); // epoch
+        assert_eq!(compare_versions("1.0~beta", "1.0"), Ordering::Less); // ~
+        assert_eq!(compare_versions("2.10", "2.9"), Ordering::Greater); // numeric
+        assert_eq!(compare_versions("1.0-1", "1.0"), Ordering::Greater); // rev > none
+        assert_eq!(compare_versions("1.0-0", "1.0"), Ordering::Equal); // "-0" == none
+        assert_eq!(compare_versions("1a", "11"), Ordering::Less);
+        assert_eq!(compare_versions("1.0a10", "1.0a9"), Ordering::Greater);
+        assert_eq!(
+            compare_versions("1.0+really2.0-1", "1.0-1"),
+            Ordering::Greater
+        );
+        assert_eq!(compare_versions("0~", "0"), Ordering::Less);
     }
 }
 
