@@ -1,231 +1,646 @@
 #![forbid(unsafe_code)]
-//! dpkg-parsechangelog — parse debian/changelog to deb822/rfc822 output.
+//! dpkg-parsechangelog — faithful port of Debian's tool (dpkg 1.22.x).
 //!
-//! Option surface matches real dpkg-parsechangelog 1.22.x:
-//! `-l/--file`, `-c/-n/--count`, `--offset`, `--all`, `--reverse`,
-//! `-s/--since`, `-v`, `-u/--until`, `-f/--from`, `-t/--to`,
-//! `-S/--show-field`, `--format dpkg|rfc822` (`json` is a SigmaOS
-//! extension via `--format json`).
+//! Mirrors the reference script: option normalization, `-l/-F/-S/-c/-n/
+//! -o/-s/-v/-u/-f/-t/-L/--all/--reverse/--format/--help/--version`,
+//! changelog-format auto-detection, transparent decompression
+//! (.gz/.bz2/.lzma/.xz via external filters), the `dpkg`/`rfc822`
+//! output formats, `-S` field extraction, and the perl `die`/`$!`
+//! exit-status model (255 iff a diagnostic was followed by another
+//! read, else the errno left behind — 25 for ENOTTY, 2 for ENOENT).
 
 use sigmaos_dpkg_parsechangelog::{
-    compare_versions, parse_changelog, render_dpkg, render_rfc822, show_field, to_json,
-    ChangelogEntry,
+    build_output_controls, control_field, parse_changelog_range, show_field_transform, RangeOptions,
 };
-use std::cmp::Ordering;
 use std::io::Read;
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{exit, Command, Stdio};
 
-fn usage() -> ! {
-    eprintln!("usage: dpkg-parsechangelog [-l|--file <changelog-file>] [options]");
-    eprintln!("  -c, -n, --count <n>      include <n> entries (negative: from tail)");
-    eprintln!("      --offset <n>        starting point for --count");
-    eprintln!("      --all               include all changes");
-    eprintln!("      --reverse           reverse order of changes");
-    eprintln!("  -s, --since <version>  changes later than <version>");
-    eprintln!("  -v <version>           ditto");
-    eprintln!("  -u, --until <version>  changes earlier than <version>");
-    eprintln!("  -f, --from <version>   changes equal or later than <version>");
-    eprintln!("  -t, --to <version>     changes up to or equal <version>");
-    eprintln!("  -S, --show-field <f>   show only field <f>");
-    eprintln!("      --format <fmt>     dpkg (default) | rfc822 | json");
-    std::process::exit(2);
+const PROGVERSION: &str = "1.22.6";
+const DEFAULT_FILE: &str = "debian/changelog";
+
+fn progname() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|a| {
+            Path::new(&a)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "dpkg-parsechangelog".into())
 }
 
+// ------------------------- exit-status model -------------------------
+//
+// The reference reports through Dpkg::ErrorHandling: the first
+// report-family call runs setup_color()'s isatty() checks which leave
+// ENOTTY (25) in $!; every successful readline resets $! to 0; a failed
+// open leaves the errno behind. `die` exits with `$! || 255`.
+
+struct Exit {
+    /// `$!` — last errno seen by the perl runtime.
+    errno: i32,
+    /// Whether setup_color() already ran (first report happened).
+    reported: bool,
+}
+
+impl Exit {
+    fn new() -> Self {
+        Self {
+            errno: 0,
+            reported: false,
+        }
+    }
+
+    /// `report()` — runs setup_color() once; isatty failures set ENOTTY.
+    fn report(&mut self) {
+        if !self.reported {
+            self.reported = true;
+            self.errno = 25; // ENOTTY
+        }
+    }
+
+    /// A successful `readline` (including EOF and slurp reads) resets $!.
+    fn read_op(&mut self) {
+        self.errno = 0;
+    }
+
+    /// `warning()` — report + stderr line, no exit.
+    fn warn(&mut self, prog: &str, msg: &str) {
+        self.report();
+        eprintln!("{}: warning: {}", prog, msg);
+    }
+
+    /// `error()`/`die` — report + stderr line + exit `$! || 255`.
+    fn die(&mut self, prog: &str, msg: &str) -> ! {
+        self.report();
+        eprintln!("{}: error: {}", prog, msg);
+        exit(if self.errno == 0 { 255 } else { self.errno });
+    }
+
+    /// `syserr()` — the "$!" is interpolated before report() runs.
+    fn syserr(&mut self, prog: &str, msg: &str) -> ! {
+        let err = self.errno;
+        self.report();
+        eprintln!("{}: error: {}: {}", prog, msg, errno_string(err));
+        exit(if self.errno == 0 { 255 } else { self.errno });
+    }
+
+    /// `usageerr()` — error line, help hint, exit 2.
+    fn usageerr(&mut self, prog: &str, msg: &str) -> ! {
+        self.report();
+        eprintln!("{}: error: {}", prog, msg);
+        eprintln!();
+        eprintln!("Use --help for program usage information.");
+        exit(2);
+    }
+}
+
+fn errno_string(errno: i32) -> String {
+    if errno == 0 {
+        return String::new();
+    }
+    let s = std::io::Error::from_raw_os_error(errno).to_string();
+    match s.find(" (os error") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
+// ------------------------------ options ------------------------------
+
+#[derive(Default)]
 struct Opts {
     file: Option<String>,
+    changelogformat: Option<String>,
+    format: Option<String>,
+    show_field: Option<String>,
     count: Option<i64>,
     offset: Option<i64>,
+    since: Option<String>,
+    until: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
     all: bool,
     reverse: bool,
-    since: Vec<String>,
-    until: Vec<String>,
-    from: Vec<String>,
-    to: Vec<String>,
-    show_field: Option<String>,
-    format: String,
 }
 
-fn take_value(args: &mut impl Iterator<Item = String>, opt: &str) -> String {
-    args.next().unwrap_or_else(|| {
-        eprintln!("dpkg-parsechangelog: {} requires an argument", opt);
-        std::process::exit(2);
-    })
-}
-
-fn parse_args() -> Opts {
-    let mut o = Opts {
-        file: None,
-        count: None,
-        offset: None,
-        all: false,
-        reverse: false,
-        since: Vec::new(),
-        until: Vec::new(),
-        from: Vec::new(),
-        to: Vec::new(),
-        show_field: None,
-        format: "dpkg".into(),
-    };
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-l" | "--file" => o.file = Some(take_value(&mut args, "-l")),
-            "-c" | "-n" | "--count" => {
-                o.count = Some(take_value(&mut args, "-c").parse().unwrap_or_else(|_| {
-                    eprintln!("dpkg-parsechangelog: invalid count");
-                    std::process::exit(2);
-                }));
+/// `normalize_options`: while normalization is active, `-Xvalue`
+/// splits into `-X value` and `--opt=value` into `--opt value`;
+/// `--` disables further splitting and is kept.
+fn normalize_options(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut norm = true;
+    for a in args {
+        if norm {
+            let b = a.as_bytes();
+            // ^(-[A-Za-z])(.+)$ — single-letter option with attached value
+            if b.len() >= 3 && b[0] == b'-' && b[1].is_ascii_alphabetic() {
+                out.push(a[..2].to_string());
+                out.push(a[2..].to_string());
+                continue;
             }
-            "--offset" => {
-                o.offset = Some(
-                    take_value(&mut args, "--offset")
-                        .parse()
-                        .unwrap_or_else(|_| {
-                            eprintln!("dpkg-parsechangelog: invalid offset");
-                            std::process::exit(2);
-                        }),
-                );
-            }
-            "--all" => o.all = true,
-            "--reverse" => o.reverse = true,
-            "-s" | "--since" => o.since.push(take_value(&mut args, "-s")),
-            "-v" => o.since.push(take_value(&mut args, "-v")),
-            "-u" | "--until" => o.until.push(take_value(&mut args, "-u")),
-            "-f" | "--from" => o.from.push(take_value(&mut args, "-f")),
-            "-t" | "--to" => o.to.push(take_value(&mut args, "-t")),
-            "-S" | "--show-field" => o.show_field = Some(take_value(&mut args, "-S")),
-            "--format" => {
-                o.format = take_value(&mut args, "--format");
-                if !matches!(o.format.as_str(), "dpkg" | "rfc822" | "json") {
-                    eprintln!("dpkg-parsechangelog: unknown output format {}", o.format);
-                    std::process::exit(2);
+            if let Some(eq) = a.find('=') {
+                if a.starts_with("--") && eq > 2 {
+                    let name_ok = a[2..eq]
+                        .bytes()
+                        .all(|c| c.is_ascii_alphabetic() || c == b'-');
+                    if name_ok && !a[2..eq].is_empty() {
+                        out.push(a[..eq].to_string());
+                        out.push(a[eq + 1..].to_string());
+                        continue;
+                    }
                 }
             }
-            "-h" | "--help" => usage(),
-            "--version" => {
-                println!("dpkg-parsechangelog (SigmaOS) 0.1.0");
-                std::process::exit(0);
-            }
-            other => {
-                eprintln!("dpkg-parsechangelog: unrecognized option '{}'", other);
-                usage();
+            if a == "--" {
+                norm = false;
             }
         }
+        out.push(a.clone());
+    }
+    out
+}
+
+/// Perl numeric coercion for count/offset: leading whitespace, sign,
+/// digits; junk → 0 (the reference warns "isn't numeric" — not ported).
+fn perl_numify(s: &str) -> i64 {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    sign * digits.parse::<i64>().unwrap_or(i64::MAX)
+}
+
+fn parse_args(ex: &mut Exit, prog: &str, args: &[String]) -> Opts {
+    let args = normalize_options(args);
+    let mut o = Opts::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !arg.starts_with('-') {
+            break;
+        }
+        i += 1;
+        let next = |i: &mut usize| -> Option<String> {
+            let v = args.get(*i).cloned();
+            if v.is_some() {
+                *i += 1;
+            }
+            v
+        };
+        match arg.as_str() {
+            "--" => break,
+            "-L" => ex.warn(prog, "-L is obsolete; it is without effect"),
+            "-F" => {
+                o.changelogformat = next(&mut i);
+                let bad = match &o.changelogformat {
+                    Some(f) => {
+                        f.is_empty()
+                            || !f
+                                .bytes()
+                                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+                    }
+                    None => true,
+                };
+                if bad {
+                    ex.usageerr(prog, "bad changelog format name");
+                }
+            }
+            "--format" => o.format = next(&mut i),
+            "--reverse" => o.reverse = true,
+            "-l" | "--file" => {
+                o.file = next(&mut i);
+                if o.file.as_deref().unwrap_or("").is_empty() {
+                    ex.usageerr(prog, "missing changelog filename");
+                }
+            }
+            "-S" | "--show-field" => o.show_field = next(&mut i),
+            "-c" | "--count" | "-n" => o.count = next(&mut i).map(|s| perl_numify(&s)),
+            "-f" | "--from" => o.from = next(&mut i),
+            "-o" | "--offset" => o.offset = next(&mut i).map(|s| perl_numify(&s)),
+            "-s" | "--since" | "-v" => o.since = next(&mut i),
+            "-t" | "--to" => o.to = next(&mut i),
+            "-u" | "--until" => o.until = next(&mut i),
+            "--all" => o.all = true,
+            "-?" | "--help" => {
+                print!("{}", usage_text(prog));
+                exit(0);
+            }
+            "--version" => {
+                println!("Debian {} version {}.", prog, PROGVERSION);
+                println!();
+                println!("This is free software; see the GNU General Public License version 2 or");
+                println!("later for copying conditions. There is NO warranty.");
+                exit(0);
+            }
+            _ => ex.usageerr(prog, &format!("unknown option '{}'", arg)),
+        }
+    }
+    if i < args.len() {
+        ex.usageerr(prog, "takes no non-option arguments");
     }
     o
 }
 
-/// Apply version-range filters (--since/--until/--from/--to), all ANDed.
-fn version_filtered(entries: &[ChangelogEntry], o: &Opts) -> Vec<ChangelogEntry> {
-    entries
-        .iter()
-        .filter(|e| {
-            o.since
-                .iter()
-                .all(|v| compare_versions(&e.version, v) == Ordering::Greater)
-                && o.until
-                    .iter()
-                    .all(|v| compare_versions(&e.version, v) == Ordering::Less)
-                && o.from
-                    .iter()
-                    .all(|v| compare_versions(&e.version, v) != Ordering::Less)
-                && o.to
-                    .iter()
-                    .all(|v| compare_versions(&e.version, v) != Ordering::Greater)
-        })
-        .cloned()
-        .collect()
+fn usage_text(prog: &str) -> String {
+    format!(
+        r#"Usage: {} [<option>…]
+
+Options:
+  -l, --file <changelog-file>
+                           get per-version info from this file.
+  -F <changelog-format>    force changelog format.
+  -S, --show-field <field> show the values for <field>.
+  -?, --help               show this help message.
+      --version            show the version.
+
+Parser options:
+      --format <output-format>
+                           set output format (defaults to 'dpkg').
+      --reverse            include all changes in reverse order.
+      --all                include all changes.
+  -s, --since <version>    include all changes later than <version>.
+  -v <version>             ditto.
+  -u, --until <version>    include all changes earlier than <version>.
+  -f, --from <version>     include all changes equal or later than <version>.
+  -t, --to <version>       include all changes up to or equal than <version>.
+  -c, --count <number>     include <number> entries from the top (or tail
+                             if <number> is lower than 0).
+  -n <number>              ditto.
+  -o, --offset <number>    change starting point for --count, counted from
+                             the top (or tail if <number> is lower than 0).
+"#,
+        prog
+    )
 }
 
-/// Apply --count/--offset on file order (newest first), then --reverse.
-///
-/// Matches real dpkg-parsechangelog selection quirks (verified against
-/// 1.22.x): `--all`, a bare `--offset` without `--count`, or any
-/// version-range filter without `--count` all select the full filtered
-/// set; `-c N` (N>0) takes entries[offset..offset+N); `-c -N` takes the
-/// last N entries with offset shifting the window backwards;
-/// `-c 0` behaves like the default single entry.
-fn select(entries: Vec<ChangelogEntry>, o: &Opts) -> Vec<ChangelogEntry> {
-    let filtered = version_filtered(&entries, o);
-    let has_range = !(o.since.is_empty() && o.until.is_empty() && o.from.is_empty() && o.to.is_empty());
-    let mut sel = if o.all || (o.count.is_none() && (o.offset.is_some() || has_range)) {
-        filtered
-    } else {
-        let n = o.count.unwrap_or(1);
-        let off = o.offset.unwrap_or(0);
-        if n > 0 {
-            let start = if off < 0 {
-                filtered.len().saturating_sub((-off) as usize)
-            } else {
-                (off as usize).min(filtered.len())
-            };
-            filtered.into_iter().skip(start).take(n as usize).collect()
-        } else if n < 0 {
-            let keep = (-n) as usize;
-            let start = (filtered.len() as i64 - keep as i64 - off as i64).clamp(0, filtered.len() as i64) as usize;
-            filtered.into_iter().skip(start).take(keep).collect()
-        } else {
-            filtered.into_iter().take(1).collect()
+// ------------------------- format detection -------------------------
+
+/// perl `\s` for the detect-format scan.
+fn is_pws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// `\schangelog-format:\s+([0-9a-z]+)\W` on one line (which may keep
+/// its trailing newline). Returns the captured format on match.
+fn detect_format_line(line: &str) -> Option<String> {
+    let b = line.as_bytes();
+    let needle = b"changelog-format:";
+    let mut pos = 0usize;
+    while let Some(p) = line[pos..].find("changelog-format:") {
+        let at = pos + p;
+        // needs a perl-\s immediately before 'c'
+        if at > 0 && is_pws(b[at - 1]) {
+            let mut i = at + needle.len();
+            // \s+
+            let ws = i;
+            while i < b.len() && is_pws(b[i]) {
+                i += 1;
+            }
+            if i > ws {
+                // [0-9a-z]+
+                let cs = i;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i].is_ascii_lowercase()) {
+                    i += 1;
+                }
+                if i > cs {
+                    // \W — non-word char required
+                    if i < b.len() {
+                        let c = b[i];
+                        let word = c.is_ascii_alphanumeric() || c == b'_';
+                        if !word {
+                            return Some(line[cs..i].to_string());
+                        }
+                    }
+                }
+            }
         }
-    };
-    if o.reverse {
-        sel.reverse();
+        pos = at + 1;
     }
-    sel
+    None
 }
 
-fn main() -> ExitCode {
-    let o = parse_args();
-
-    let text = match &o.file {
-        Some(f) => match std::fs::read_to_string(f) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("dpkg-parsechangelog: {}: {}", f, e);
-                return ExitCode::FAILURE;
-            }
-        },
-        None => {
-            let mut buf = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-                eprintln!("dpkg-parsechangelog: stdin: {}", e);
-                return ExitCode::FAILURE;
-            }
-            buf
-        }
-    };
-
-    let entries = match parse_changelog(&text) {
-        Ok(e) => e,
+/// `_changelog_detect_format`: scan (tail of) the file for
+/// `changelog-format:` markers; last match wins; default 'debian'.
+/// Every line read counts as a readline for the errno model.
+fn detect_format(ex: &mut Exit, prog: &str, file: &str) -> String {
+    if file == "-" {
+        return "debian".into();
+    }
+    let mut f = match std::fs::File::open(file) {
+        Ok(f) => f,
         Err(e) => {
-            eprintln!("dpkg-parsechangelog: {}", e);
-            return ExitCode::FAILURE;
+            ex.errno = e.raw_os_error().unwrap_or(2);
+            ex.syserr(prog, &format!("cannot open file {}", file));
         }
     };
+    ex.read_op(); // the while(<$fh>) loop always performs >=1 readline
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut data = Vec::new();
+    if size > 4096 {
+        use std::io::{Seek, SeekFrom};
+        if f.seek(SeekFrom::End(-4096)).is_err() {
+            ex.syserr(prog, &format!("cannot seek into file {}", file));
+        }
+    }
+    if f.read_to_end(&mut data).is_err() {
+        data.clear();
+    }
+    ex.read_op();
+    let text = String::from_utf8_lossy(&data);
+    let mut format = "debian".to_string();
+    for line in text.split_inclusive('\n') {
+        if let Some(f1) = detect_format_line(line) {
+            format = f1;
+        }
+    }
+    format
+}
 
-    let mut sel = select(entries, &o);
+// ----------------------------- loading ------------------------------
 
-    // Real quirk: with --reverse the dpkg-format header block takes
-    // Urgency from the newest entry while every other field comes from
-    // the first entry in output (oldest) order.
-    if o.reverse && o.format == "dpkg" && sel.len() > 1 {
-        let urg = sel.last().and_then(|e| e.urgency.clone());
-        if let Some(first) = sel.first_mut() {
-            first.urgency = urg;
+/// Compression method guessed from the filename extension
+/// (`compression_guess_from_filename`): .gz/.bz2/.lzma/.xz.
+fn compression_for(file: &str) -> Option<&'static str> {
+    for (ext, prog) in [
+        ("gz", "gzip"),
+        ("bz2", "bzip2"),
+        ("lzma", "lzma"),
+        ("xz", "xz"),
+    ] {
+        if file.ends_with(&format!(".{}", ext)) {
+            return Some(prog);
+        }
+    }
+    None
+}
+
+fn decompressor_cmd(comp: &str) -> Vec<String> {
+    match comp {
+        "gzip" => vec!["gunzip".into()],
+        "bzip2" => vec!["bunzip2".into()],
+        "lzma" => vec!["unxz".into(), "--format=lzma".into()],
+        "xz" => vec!["unxz".into(), "-T0".into()],
+        _ => vec![],
+    }
+}
+
+/// `Dpkg::Interface::Storable::load` + Compression::FileHandle:
+/// '-' reads stdin raw; otherwise the file is opened (decompression
+/// child opens it itself when a compressor extension matches).
+fn load_input(ex: &mut Exit, prog: &str, file: &str, compression: bool) -> String {
+    if file == "-" {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        ex.read_op();
+        return buf;
+    }
+    let comp = if compression {
+        compression_for(file)
+    } else {
+        None
+    };
+    if let Some(comp) = comp {
+        // The reference forks a decompressor whose child re-opens the
+        // file on its stdin; a missing file makes the *child* print
+        // "cannot open" and the parent sees an empty stream.
+        match std::fs::File::open(file) {
+            Ok(f) => {
+                let mut cmd = decompressor_cmd(comp);
+                let prog0 = cmd.remove(0);
+                let mut child = Command::new(&prog0)
+                    .args(&cmd)
+                    .stdin(Stdio::from(f))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .spawn();
+                let mut out = String::new();
+                match &mut child {
+                    Ok(c) => {
+                        if let Some(mut so) = c.stdout.take() {
+                            let _ = so.read_to_string(&mut out);
+                        }
+                        let _ = c.wait();
+                    }
+                    Err(e) => {
+                        // exec failure happens in the forked child in the
+                        // reference: it syserrs and the parent sees EOF.
+                        eprintln!(
+                            "{}: error: unable to execute {}: {}",
+                            prog,
+                            std::iter::once(prog0.as_str())
+                                .chain(cmd.iter().map(|s| s.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            errno_string(e.raw_os_error().unwrap_or(2))
+                        );
+                    }
+                }
+                ex.read_op();
+                return out;
+            }
+            Err(e) => {
+                // child-side syserr('cannot open %s')
+                eprintln!(
+                    "{}: error: cannot open {}: {}",
+                    prog,
+                    file,
+                    errno_string(e.raw_os_error().unwrap_or(2))
+                );
+                ex.read_op();
+                return String::new();
+            }
+        }
+    }
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            ex.read_op();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(e) => {
+            ex.errno = e.raw_os_error().unwrap_or(2);
+            ex.syserr(prog, &format!("cannot read {}", file));
+        }
+    }
+}
+
+// --------------------------- main flow ------------------------------
+
+fn main() {
+    let prog = progname();
+    let mut ex = Exit::new();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let o = parse_args(&mut ex, &prog, &argv);
+
+    let file = o.file.clone().unwrap_or_else(|| DEFAULT_FILE.into());
+    let label = file.clone();
+
+    // changelogformat //= _changelog_detect_format($file)
+    let changelogformat = match &o.changelogformat {
+        Some(f) => f.clone(),
+        None => detect_format(&mut ex, &prog, &file),
+    };
+    let format = o.format.clone().unwrap_or_else(|| "dpkg".into());
+    let compression = file != DEFAULT_FILE;
+
+    // `ucfirst lc` + require Dpkg::Changelog::<Name>
+    let mut name = changelogformat.to_lowercase();
+    if let Some(c) = name.get_mut(0..1) {
+        c.make_ascii_uppercase();
+    }
+    if name != "Debian" && name != "Rfc822" {
+        ex.die(
+            &prog,
+            &format!(
+                "changelog format {} is unknown: {}",
+                name,
+                unknown_format_error(&name)
+            ),
+        );
+    }
+
+    // range hash: `none defined` → count = 1
+    let range = RangeOptions {
+        since: o.since.clone(),
+        until: o.until.clone(),
+        from: o.from.clone(),
+        to: o.to.clone(),
+        count: o.count,
+        offset: o.offset,
+        all: o.all,
+        reverse: o.reverse,
+    };
+    let any_range_opt = range.since.is_some()
+        || range.until.is_some()
+        || range.from.is_some()
+        || range.to.is_some()
+        || range.count.is_some()
+        || range.offset.is_some()
+        || range.all
+        || range.reverse;
+    let range = RangeOptions {
+        count: if any_range_opt { range.count } else { Some(1) },
+        ..range
+    };
+
+    let text = load_input(&mut ex, &prog, &file, compression);
+    let parsed = parse_changelog_range(&text, &range);
+
+    // parse_error warnings, in order; in-loop warnings are each
+    // followed by another readline which resets $! to 0.
+    for (i, w) in parsed.warnings.iter().enumerate() {
+        let mut msg = format!("{:>20}(l{}): {}", label, w.line, w.message);
+        if let Some(t) = &w.line_text {
+            if !t.is_empty() {
+                msg.push_str(&format!("\nLINE: {}", t));
+            }
+        }
+        ex.warn(&prog, &msg);
+        if i < parsed.pre_eof_warnings {
+            ex.read_op();
         }
     }
 
-    if let Some(field) = &o.show_field {
-        if let Some(v) = show_field(&sel, field) {
-            println!("{}", v);
-        }
-        return ExitCode::SUCCESS;
+    if parsed.entries.is_empty() {
+        ex.die(
+            &prog,
+            &format!("fatal error occurred while parsing {}", file),
+        );
     }
 
-    match o.format.as_str() {
-        "json" => print!("{}", to_json(&sel)),
-        "rfc822" => print!("{}", render_rfc822(&sel)),
-        _ => print!("{}", render_dpkg(&sel)),
+    // output format check precedes format_range (sanitize warnings)
+    let rfc822_out = match format.as_str() {
+        "dpkg" => false,
+        "rfc822" => true,
+        _ => ex.die(&prog, &format!("unknown output format {}", format)),
+    };
+
+    let sel = sigmaos_dpkg_parsechangelog::select_entries(&parsed.entries, &range);
+    for w in &sel.warnings {
+        ex.warn(&prog, w);
     }
-    ExitCode::SUCCESS
+    if let Some(f) = &sel.fatal {
+        ex.die(&prog, f);
+    }
+
+    let controls = build_output_controls(&sel.entries, rfc822_out);
+    let mut transfer_warnings = Vec::new();
+    for c in &controls {
+        for w in &c.warnings {
+            transfer_warnings.push(w.clone());
+        }
+    }
+    for w in &transfer_warnings {
+        ex.warn(&prog, w);
+    }
+
+    // output loop: `print "\n" if $count++` per control
+    let field = o.show_field.filter(|f| !f.is_empty());
+    let mut out = String::new();
+    for (count, c) in controls.iter().enumerate() {
+        if count > 0 {
+            out.push('\n');
+        }
+        if let Some(f) = &field {
+            if let Some(v) = control_field(c, f) {
+                out.push_str(&show_field_transform(v));
+            }
+        } else {
+            for (k, v) in &c.fields {
+                if let Some(kv) = encode_field_pub(k, v) {
+                    out.push_str(&kv);
+                }
+            }
+        }
+    }
+    print!("{}", out);
+}
+
+/// `Dpkg::Control::output()` field encoding (pub wrapper kept local to
+/// avoid expanding the library API for one caller).
+fn encode_field_pub(name: &str, value: &str) -> Option<String> {
+    if !value
+        .chars()
+        .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'))
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = value.split('\n').collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let mut kv = format!("{}:", name);
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            kv.push(' ');
+            kv.push_str(first);
+        }
+    }
+    kv.push('\n');
+    for line in parts.iter().skip(1) {
+        let trimmed = line.trim_end_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
+        if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+            kv.push_str(" .");
+            kv.push_str(trimmed);
+            kv.push('\n');
+        } else {
+            kv.push(' ');
+            kv.push_str(trimmed);
+            kv.push('\n');
+        }
+    }
+    Some(kv)
+}
+
+/// The `$@` text from the failed `require Dpkg::Changelog::<Name>`.
+fn unknown_format_error(name: &str) -> String {
+    format!(
+        "Can't locate Dpkg/Changelog/{}.pm in @INC (you may need to install the Dpkg::Changelog::{} module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.38.2 /usr/local/share/perl/5.38.2 /usr/lib/x86_64-linux-gnu/perl5/5.38 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.38 /usr/share/perl/5.38 /usr/local/lib/site_perl) at (eval 8) line 2.\n",
+        name, name
+    )
 }

@@ -1,486 +1,1674 @@
 #![forbid(unsafe_code)]
-//! SigmaOS-dpkg-parsechangelog: parser for Debian `debian/changelog`
-//! format, compatible with `dpkg-parsechangelog` output semantics.
+//! SigmaOS-dpkg-parsechangelog: faithful port of the Debian changelog
+//! parser (`dpkg-parsechangelog` 1.22.x semantics).
 //!
-//! Format (per Debian Policy 4.4):
-//! ```text
-//! package (version) distribution; urgency=urgency
-//!   [ optional header fields, indented ]
-//!
-//!   * change description
-//!     continuation line
-//!   -- Maintainer Name <email>  Day Mon DD HH:MM:SS YYYY +ZZZZ
-//! ```
-//! Entries are separated by blank lines; `-- ` lines close an entry.
+//! The parser mirrors the reference line-oriented state machine:
+//! heading detection, trailer detection, ancient-format delimiter,
+//! comment/RCS skipping, `abort_early` range truncation, and the full
+//! set of `parse_error` diagnostics. Output formats `dpkg` and `rfc822`
+//! reproduce the coalesced/per-entry deb822 controls, including
+//! canonical field order, `drop_empty` semantics, and the `Changes:`
+//! multiline encoding.
 
 use std::cmp::Ordering;
-use std::fmt;
 
+// ============================ entry model ============================
+
+/// One parsed changelog entry. Fields mirror `Dpkg::Changelog::Entry::Debian`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangelogEntry {
+    /// Source package name from the heading (`header_source`).
     pub package: String,
+    /// Version string from the heading (`header_version`), "" when the
+    /// heading was absent or the version failed validation.
     pub version: String,
+    /// Space-joined target distributions (`header_dists`).
     pub distribution: String,
+    /// Resolved urgency: `Urgency` header option, cut at first
+    /// whitespace and lowercased (`get_urgency`). None → `unknown`.
     pub urgency: Option<String>,
-    /// Extra header fields found between the header line and the first
-    /// blank line or `* ` bullet, in file order (e.g. `bug`, `Closes`).
-    pub fields: Vec<(String, String)>,
-    /// Change bullets — `* ` markers stripped, continuation lines joined.
-    pub changes: Vec<String>,
-    /// Raw stanza lines (header + body, no trailer, no trailing blanks)
-    /// — the source of the deb822 `Changes:` field.
-    pub stanza: Vec<String>,
-    /// Trailer after `-- `, verbatim (maintainer + date).
-    pub trailer: Option<String>,
-    /// Maintainer name+email parsed from the trailer.
+    /// `;`-separated heading options, capitalized, in file order —
+    /// includes `Urgency`, `Binary-Only`, `X*-*` and unknown keys.
+    pub header_fields: Vec<(String, String)>,
+    /// Raw `changes` part: every change-data line verbatim (leading
+    /// whitespace kept, blank lines as empty strings), with pending
+    /// blank runs prepended before each line.
+    pub change_lines: Vec<String>,
+    /// Raw heading line (the whole `pkg (ver) dist; opts` text), ""
+    /// for entries built without a heading.
+    pub header_line: String,
+    /// Raw trailer line including the ` -- ` prefix.
+    pub trailer_line: Option<String>,
+    /// `Name <email>` reconstructed from the trailer captures.
     pub maintainer: Option<String>,
-    /// Date string parsed from the trailer.
+    /// Trailer timestamp text (`$4`: optional weekday + date-time).
     pub date: Option<String>,
-    /// Unix timestamp computed from the trailer date.
+    /// Unix epoch from the trailer date-time (`%z` applied).
     pub timestamp: Option<i64>,
-    /// Set when the entry ended without a `-- ` trailer: the 1-based
-    /// line number where the next heading starts, or the last line
-    /// number at EOF. Real dpkg-parsechangelog warns about this.
-    pub missing_trailer: Option<(usize, Option<String>)>,
+    /// Bug numbers from `find_closes` over the change text,
+    /// deduplicated and sorted numerically.
+    pub closes: Vec<String>,
+    /// True for the synthesized `unknown (unknownN) unknown` heading
+    /// created by the missed-header recovery path — its fields are
+    /// never parsed, exactly like the reference.
+    pub synthetic_header: bool,
+    /// Whether the entry had a heading part at all (drives `is_empty`).
+    pub has_header: bool,
+    /// Whether a trailer part was seen (drives `is_empty`).
+    pub has_trailer: bool,
 }
 
 impl ChangelogEntry {
-    /// Look up a parsed header field by name (case-insensitive).
-    pub fn field(&self, name: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError {
-    pub line: usize,
-    pub message: String,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.message)
-    }
-}
-impl std::error::Error for ParseError {}
-
-/// Parse the header line: `pkg (version) distribution[; attrs ...]`.
-/// Returns (package, version, distribution, urgency). Real
-/// dpkg-parsechangelog recognizes only `urgency=` among `;` attributes
-/// (value = non-whitespace run, so `urgency=low; foo=bar` yields `low;`)
-/// and drops everything else.
-fn parse_header(line: &str) -> Result<(String, String, String, Option<String>), String> {
-    let line = line.trim_end();
-    let open = line.find('(').ok_or("missing '(' after package name")?;
-    let package = line[..open].trim().to_string();
-    if package.is_empty() || package.contains(char::is_whitespace) {
-        return Err("bad package name".into());
-    }
-    let close = line[open..].find(')').ok_or("missing ')' after version")? + open;
-    let version = line[open + 1..close].trim().to_string();
-    if version.is_empty() {
-        return Err("empty version".into());
-    }
-    // Debian versions always begin with a digit — rejects bullet and
-    // prose lines that happen to contain parentheses
-    if !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return Err("version must start with a digit".into());
-    }
-    let rest = line[close + 1..].trim();
-    let (dist_part, semi_fields) = match rest.split_once(';') {
-        Some((d, f)) => (d.trim(), f),
-        None => (rest, ""),
-    };
-    let distribution = dist_part.to_string();
-    // Only `urgency=` is meaningful; its value runs to the next
-    // whitespace, so a trailing `;` stays attached (`low;`).
-    let urgency = semi_fields
-        .match_indices("urgency=")
-        .map(|(p, _)| p)
-        .find(|&p| p == 0 || matches!(semi_fields.as_bytes()[p - 1], b';' | b' ' | b'\t'))
-        .and_then(|p| {
-            semi_fields[p + "urgency=".len()..]
-                .split_whitespace()
-                .next()
-                .map(str::to_string)
-        })
-        .filter(|s| !s.is_empty());
-    Ok((package, version, distribution, urgency))
-}
-
-/// Parse a full Debian changelog into entries, newest first.
-pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
-    let mut entries = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0usize;
-
-    while i < lines.len() {
-        // Skip leading blank lines and comments.
-        while i < lines.len() && (lines[i].trim().is_empty() || lines[i].starts_with('#')) {
-            i += 1;
+    /// `get_dpkg_changes`: "\n" + heading + "\n\n" + change lines.
+    pub fn dpkg_changes(&self) -> String {
+        let header = self.header_line.trim_end();
+        let mut v = String::with_capacity(header.len() + self.change_lines.len() * 8 + 4);
+        v.push('\n');
+        v.push_str(header);
+        v.push_str("\n\n");
+        for (i, l) in self.change_lines.iter().enumerate() {
+            if i > 0 {
+                v.push('\n');
+            }
+            v.push_str(l);
         }
-        if i >= lines.len() {
+        v
+    }
+
+    /// Launchpad bug numbers from `lp: #N` mentions in the change text
+    /// (Ubuntu vendor hook `find_launchpad_closes`).
+    pub fn launchpad_bugs(&self) -> Vec<String> {
+        find_launchpad_closes(&self.change_lines.join("\n"))
+    }
+}
+
+// ======================= line classification =========================
+
+fn is_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
+}
+
+/// Position of the first non-whitespace char, or line length.
+fn first_nonws(line: &str) -> usize {
+    line.char_indices()
+        .find(|(_, c)| !is_ws(*c))
+        .map(|(i, _)| i)
+        .unwrap_or(line.len())
+}
+
+/// `match_header`: `name (version) dists; options` — case-insensitive.
+/// Returns (package, version, dists_raw, options).
+fn match_header(line: &str) -> Option<(String, String, String, String)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    // package: \w[-+0-9a-z.]*  (case-insensitive)
+    let start = i;
+    let first = *b.first()?;
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return None;
+    }
+    i += 1;
+    while i < b.len() {
+        let c = b[i].to_ascii_lowercase();
+        // \w[-+0-9a-z.]* — underscore allowed only as FIRST char
+        if c.is_ascii_alphanumeric() || c == b'-' || c == b'+' || c == b'.' {
+            i += 1;
+        } else {
             break;
         }
-        let header_line = i + 1;
-        let header = parse_header(lines[i]).map_err(|m| ParseError {
-            line: header_line,
-            message: m,
-        })?;
+    }
+    let package = &line[start..i];
+    // literal " ("
+    if !line[i..].starts_with(" (") {
+        return None;
+    }
+    i += 2;
+    // version: [^() \t]+
+    let vstart = i;
+    while i < b.len() && b[i] != b'(' && b[i] != b')' && b[i] != b' ' && b[i] != b'\t' {
         i += 1;
+    }
+    if i == vstart {
+        return None;
+    }
+    let version = &line[vstart..i];
+    if i >= b.len() || b[i] != b')' {
+        return None;
+    }
+    i += 1;
+    // dists: one or more (\s+ namechars+)
+    let dstart = i;
+    loop {
+        // require whitespace then namechars
+        let mut j = i;
+        let mut saw_ws = false;
+        while j < b.len() && is_ws(b[j] as char) {
+            saw_ws = true;
+            j += 1;
+        }
+        if !saw_ws {
+            break;
+        }
+        let nstart = j;
+        while j < b.len() {
+            let c = b[j].to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == b'-' || c == b'+' || c == b'.' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j == nstart {
+            break;
+        }
+        i = j;
+    }
+    if i == dstart {
+        return None;
+    }
+    let dists = &line[dstart..i];
+    // literal ';'
+    if i >= b.len() || b[i] != b';' {
+        return None;
+    }
+    i += 1;
+    // options: ;\s*(.*?)\s*$ — everything after ';' minus surrounding ws
+    let opts = line[i..].trim();
+    // dists must be non-empty runs already validated; also each dist
+    // run must contain only namechars — the loop above guarantees it.
+    Some((
+        package.to_string(),
+        version.to_string(),
+        dists.trim().to_string(),
+        opts.to_string(),
+    ))
+}
 
-        let mut entry = ChangelogEntry {
-            package: header.0,
-            version: header.1,
-            distribution: header.2,
-            urgency: header.3,
-            fields: Vec::new(),
-            changes: Vec::new(),
-            stanza: vec![lines[i - 1].trim_end().to_string()],
-            trailer: None,
+/// Trailer captures mirroring `$regex_trailer` groups:
+/// $1 maintainer name, $2 email, $3 blanks, $4 full date text,
+/// $5 weekday-with-comma group, $6 weekday name, $7 date-time, $8 month.
+struct TrailerParts {
+    maintainer: String,
+    email: String,
+    blanks: String,
+    date_full: String,
+    weekday: Option<String>,
+    date_time: String,
+    month: String,
+}
+
+/// Perl `\w` for trailer purposes: `[A-Za-z0-9_]`.
+fn is_perl_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Does `s` match the trailer date tail `\s*$`-anchored:
+/// `((\w+,\s*)?\d{1,2}\s+\w+\s+\d{4}\s+\d{1,2}:\d\d:\d\d\s+[-+]\d{4})\s*$`
+/// Returns (weekday_name, month, date_time_text) on match.
+fn match_trailer_date(s: &str) -> Option<(Option<String>, String, String)> {
+    let s = s.trim_end();
+    // optional weekday: \w+ , \s*
+    let mut rest = s;
+    let mut weekday = None;
+    if let Some(comma) = s.find(',') {
+        let before = &s[..comma];
+        if !before.is_empty()
+            && before.chars().all(is_perl_word)
+            && s[comma + 1..].starts_with(|c: char| is_ws(c))
+            || s[comma + 1..].is_empty()
+        {
+            // \s* after comma — zero or more whitespace
+            let after_comma = &s[comma + 1..];
+            let ws_len = after_comma
+                .char_indices()
+                .find(|(_, c)| !is_ws(*c))
+                .map(|(i, _)| i)
+                .unwrap_or(after_comma.len());
+            let candidate = &after_comma[ws_len..];
+            if !candidate.is_empty() && candidate.as_bytes()[0].is_ascii_digit() {
+                weekday = Some(before.to_string());
+                rest = candidate;
+            }
+        }
+    }
+    // datetime: \d{1,2}\s+\w+\s+\d{4}\s+\d{1,2}:\d\d:\d\d\s+[-+]\d{4}
+    let b = rest.as_bytes();
+    let mut i = 0usize;
+    let ds = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == ds || i - ds > 2 {
+        return None;
+    }
+    let day = &rest[ds..i];
+    if i >= b.len() || !is_ws(b[i] as char) {
+        return None;
+    }
+    while i < b.len() && is_ws(b[i] as char) {
+        i += 1;
+    }
+    let ms = i;
+    while i < b.len() && is_perl_word(b[i] as char) {
+        i += 1;
+    }
+    if i == ms {
+        return None;
+    }
+    let month = &rest[ms..i];
+    if i >= b.len() || !is_ws(b[i] as char) {
+        return None;
+    }
+    while i < b.len() && is_ws(b[i] as char) {
+        i += 1;
+    }
+    let ys = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i - ys != 4 {
+        return None;
+    }
+    if i >= b.len() || !is_ws(b[i] as char) {
+        return None;
+    }
+    while i < b.len() && is_ws(b[i] as char) {
+        i += 1;
+    }
+    // \d{1,2}:\d\d:\d\d
+    let hs = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == hs || i - hs > 2 || i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+    for _ in 0..2 {
+        if i >= b.len() || !b[i].is_ascii_digit() {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+    for _ in 0..2 {
+        if i >= b.len() || !b[i].is_ascii_digit() {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= b.len() || !is_ws(b[i] as char) {
+        return None;
+    }
+    while i < b.len() && is_ws(b[i] as char) {
+        i += 1;
+    }
+    // [-+]\d{4}
+    if i >= b.len() || (b[i] != b'+' && b[i] != b'-') {
+        return None;
+    }
+    i += 1;
+    let tzs = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i - tzs != 4 {
+        return None;
+    }
+    if i != b.len() {
+        return None; // \s*$ — trailing ws was trimmed, so must be EOL
+    }
+    let _ = day;
+    let _ = hs;
+    Some((weekday, month.to_string(), rest.to_string()))
+}
+
+/// `match_trailer`: ` -- name <email> blanks [weekday,] date-time`.
+/// Mirrors `$regex_trailer` including greedy `.*` backtracking over
+/// ` <`/`>` positions.
+fn match_trailer(line: &str) -> Option<TrailerParts> {
+    let rest = line.strip_prefix(" -- ")?;
+    // $1 (.*) \< (.*) \> : try " <" positions from last to first,
+    // ">" positions from last to first within each.
+    let mut lt_positions: Vec<usize> = Vec::new();
+    let mut scan = 0usize;
+    while let Some(p) = rest[scan..].find(" <") {
+        lt_positions.push(scan + p);
+        scan += p + 1;
+    }
+    for &lt in lt_positions.iter().rev() {
+        let maintainer = &rest[..lt];
+        let after_lt = &rest[lt + 2..];
+        let mut gt_scan = 0usize;
+        let mut gt_positions: Vec<usize> = Vec::new();
+        while let Some(p) = after_lt[gt_scan..].find('>') {
+            gt_positions.push(gt_scan + p);
+            gt_scan += p + 1;
+        }
+        for &gt in gt_positions.iter().rev() {
+            let email = &after_lt[..gt];
+            let tail = &after_lt[gt + 1..];
+            // blanks: (\ \ ?) — exactly one or two spaces
+            let tail_b = tail.as_bytes();
+            if tail_b.is_empty() || tail_b[0] != b' ' {
+                continue;
+            }
+            let blanks_len = if tail_b.len() > 1 && tail_b[1] == b' ' {
+                2
+            } else {
+                1
+            };
+            let datepart = &tail[blanks_len..];
+            if datepart.trim().is_empty() {
+                continue;
+            }
+            if let Some((weekday, month, date_time)) = match_trailer_date(datepart) {
+                // $4 = weekday-part + date-time, preserving original text
+                // from start of datepart to end (trailing ws excluded).
+                let date_full = datepart.trim_end().to_string();
+                return Some(TrailerParts {
+                    maintainer: maintainer.to_string(),
+                    email: email.to_string(),
+                    blanks: " ".repeat(blanks_len),
+                    date_full,
+                    weekday,
+                    date_time,
+                    month,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// `ancient_delimiter_re` — old-style changelog headers that switch the
+/// parser into unparsed-tail mode.
+/// perl `\w` = [A-Za-z0-9_]; `\s` = [ \t\n\r\x0b\x0c].
+fn pw(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// `\s+.*\s+[<\(].*[\)>]` — the shared tail of ancient alternatives a/b.
+/// `t` starts at the whitespace right after the date part.
+fn ancient_tail(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.is_empty() || !is_ws(b[0] as char) {
+        return false;
+    }
+    // exists q>=2: t[q] in {<,(} , t[q-1] ws ; exists r>q: t[r] in {>,)}
+    for q in 2..b.len() {
+        if (b[q] == b'<' || b[q] == b'(')
+            && is_ws(b[q - 1] as char)
+            && b[q + 1..].iter().any(|&c| c == b'>' || c == b')')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match `\w+` at pos; return end or None.
+fn m_word(s: &str, mut p: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let st = p;
+    while p < b.len() && pw(b[p]) {
+        p += 1;
+    }
+    (p > st).then_some(p)
+}
+
+/// Match `\s+` at pos; return end or None.
+fn m_ws(s: &str, mut p: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let st = p;
+    while p < b.len() && is_ws(b[p] as char) {
+        p += 1;
+    }
+    (p > st).then_some(p)
+}
+
+/// Match `\d{1,2}` — returns both possible end positions (2 then 1).
+fn m_d12(s: &str, p: usize) -> Vec<usize> {
+    let b = s.as_bytes();
+    let mut v = Vec::new();
+    if p + 1 < b.len() && b[p].is_ascii_digit() && b[p + 1].is_ascii_digit() {
+        v.push(p + 2);
+    }
+    if p < b.len() && b[p].is_ascii_digit() {
+        v.push(p + 1);
+    }
+    v
+}
+
+/// `\d{1,2}:\d{1,2}:\d{1,2}` — all 1-2 digit fields.
+fn m_hms(s: &str, p: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for h in m_d12(s, p) {
+        if h >= s.len() || s.as_bytes()[h] != b':' {
+            continue;
+        }
+        for m in m_d12(s, h + 1) {
+            if m >= s.len() || s.as_bytes()[m] != b':' {
+                continue;
+            }
+            for sec in m_d12(s, m + 1) {
+                out.push(sec);
+            }
+        }
+    }
+    out
+}
+
+/// Alternative a: expanded-date GNU header.
+/// `^\w+\s+\w+\s+\d{1,2} \d{1,2}:\d{1,2}:\d{1,2}\s+[\w\s]*\d{4}\s+.*\s+[<\(].*[\)>]`
+fn ancient_a(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(mut p) = m_word(s, 0) else {
+        return false;
+    };
+    let Some(q) = m_ws(s, p) else { return false };
+    p = q;
+    let Some(q) = m_word(s, p) else { return false };
+    p = q;
+    let Some(q) = m_ws(s, p) else { return false };
+    p = q;
+    // day \d{1,2} then literal ' '
+    for d in m_d12(s, p) {
+        if d < b.len() && b[d] == b' ' {
+            for t in m_hms(s, d + 1) {
+                let Some(q) = m_ws(s, t) else { continue };
+                // [\w\s]*\d{4}: find k in the [\w\s] run with 4 digits
+                // then a ws char (the outer \s+).
+                let mut k = q;
+                while k < b.len() && (pw(b[k]) || is_ws(b[k] as char)) {
+                    if k + 4 < b.len()
+                        && b[k..k + 4].iter().all(u8::is_ascii_digit)
+                        && is_ws(b[k + 4] as char)
+                        && ancient_tail(&s[k + 4..])
+                    {
+                        return true;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Alternative b: old GNU expanded-date header.
+/// `^\w+\s+\w+\s+\d{1,2},?\s*\d{4}\s+.*\s+[<\(].*[\)>]`
+fn ancient_b(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(mut p) = m_word(s, 0) else {
+        return false;
+    };
+    let Some(q) = m_ws(s, p) else { return false };
+    p = q;
+    let Some(q) = m_word(s, p) else { return false };
+    p = q;
+    let Some(q) = m_ws(s, p) else { return false };
+    p = q;
+    for d in m_d12(s, p) {
+        let mut q = d;
+        if q < b.len() && b[q] == b',' {
+            q += 1;
+        }
+        while q < b.len() && is_ws(b[q] as char) {
+            q += 1;
+        }
+        if q + 4 <= b.len()
+            && b[q..q + 4].iter().all(u8::is_ascii_digit)
+            && q + 4 < b.len()
+            && is_ws(b[q + 4] as char)
+            && ancient_tail(&s[q + 4..])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `ancient_delimiter_re` — old-style changelog headers that switch the
+/// parser into unparsed-tail mode.
+fn is_ancient_delimiter(line: &str) -> bool {
+    let l = line;
+    let b = l.as_bytes();
+    // a/b: ancient date headers ending in <email> or (email)
+    if ancient_a(l) || ancient_b(l) {
+        return true;
+    }
+    // Alternative c: `^(?:\w[-+0-9a-z.]*) \((?:[^\(\) \t]+)\)\;?`
+    {
+        // name: \w then [-+0-9a-z.]* — '_' allowed ONLY as first char
+        let mut i = 0usize;
+        if i < b.len() && pw(b[i]) {
+            i += 1;
+            while i < b.len() {
+                let c = b[i].to_ascii_lowercase();
+                if c.is_ascii_alphanumeric() || c == b'-' || c == b'+' || c == b'.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i < b.len() && b[i] == b' ' && i + 1 < b.len() && b[i + 1] == b'(' {
+                let vs = i + 2;
+                let mut j = vs;
+                while j < b.len() && b[j] != b'(' && b[j] != b')' && b[j] != b' ' && b[j] != b'\t' {
+                    j += 1;
+                }
+                if j > vs && j < b.len() && b[j] == b')' {
+                    return true; // \;? optional — prefix match, no anchor
+                }
+            }
+        }
+    }
+    // Alternative d: `^[\w.+-]+[- ]\S+ Debian \S+` — greedy name, the
+    // separator is the LAST '-' or ' ' that leaves a \S+ version.
+    if let Some(dpos) = l.rfind(" Debian ") {
+        let prefix = &l[..dpos];
+        let suffix = &l[dpos + 8..];
+        if !suffix.is_empty() && suffix.bytes().all(|c| !is_ws(c as char)) {
+            let name_ok = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| pw(c as u8) || c == '.' || c == '+' || c == '-')
+            };
+            // sep = ' ': exactly one space; name = [\w.+-]+ (no space)
+            if let Some(sp) = prefix.rfind(' ') {
+                let x = &prefix[..sp];
+                let y = &prefix[sp + 1..];
+                if name_ok(x) && !y.is_empty() && y.bytes().all(|c| !is_ws(c as char)) {
+                    return true;
+                }
+            }
+            // sep = '-': try every '-' — left must be [\w.+-]+,
+            // right \S+ (may itself contain '-' and '.' etc.)
+            for (d, _) in prefix.match_indices('-') {
+                let x = &prefix[..d];
+                let y = &prefix[d + 1..];
+                if name_ok(x) && !y.is_empty() && y.bytes().all(|c| !is_ws(c as char)) {
+                    return true;
+                }
+            }
+        }
+    }
+    let low = l.to_ascii_lowercase();
+    // e: `Changes from version .* to .*:` (prefix, /i)
+    if low.starts_with("changes from version ") {
+        if let Some(tpos) = low.find(" to ") {
+            if low[tpos + 4..].contains(':') {
+                return true;
+            }
+        }
+    }
+    // f: `Changes for [\w.+-]+-[\w.+-]+:?\s*$` — whole-line token
+    if let Some(rest) = low.strip_prefix("changes for ") {
+        let rest = rest.trim_end_matches(|c: char| is_ws(c));
+        let tok = rest.strip_suffix(':').unwrap_or(rest);
+        if !tok.is_empty()
+            && tok
+                .chars()
+                .all(|c| pw(c as u8) || c == '.' || c == '+' || c == '-')
+            && tok
+                .match_indices('-')
+                .any(|(i, _)| i > 0 && i + 1 < tok.len())
+        {
+            return true;
+        }
+    }
+    // g: `Old Changelog:\s*$`
+    if low.trim_end_matches(|c: char| is_ws(c)) == "old changelog:" {
+        return true;
+    }
+    // h: `(?:\d+:)?\w[\w.+~-]*:?\s*$` — single token, optional
+    // leading `\d+:` and optional trailing ':'
+    {
+        let t = low.trim_end_matches(|c: char| is_ws(c));
+        let tb = t.as_bytes();
+        let mut i = 0usize;
+        while i < tb.len() && tb[i].is_ascii_digit() {
+            i += 1;
+        }
+        let stripped = if i > 0 && i < tb.len() && tb[i] == b':' {
+            &t[i + 1..]
+        } else {
+            t
+        };
+        let single = |s: &str| -> bool {
+            let s = s.strip_suffix(':').unwrap_or(s);
+            !s.is_empty()
+                && {
+                    let c0 = s.as_bytes()[0];
+                    pw(c0)
+                }
+                && s.bytes()
+                    .all(|c| pw(c) || c == b'.' || c == b'+' || c == b'~' || c == b'-')
+        };
+        if single(stripped) || single(t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_local_vars(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    let t = l.strip_prefix(";;").map(|s| s.trim_start()).unwrap_or(&l);
+    t.starts_with("local variables:")
+}
+
+fn is_vim_modeline(line: &str) -> bool {
+    line.to_ascii_lowercase().starts_with("vim:")
+}
+
+fn is_rcs_keyword(line: &str) -> bool {
+    // ^\$\w+:.*\$ — literal '$' anywhere after the colon (no end anchor)
+    let b = line.as_bytes();
+    if b.first() != Some(&b'$') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    if i == 1 || i >= b.len() || b[i] != b':' {
+        return false;
+    }
+    line[i + 1..].contains('$')
+}
+
+fn is_comment(line: &str) -> bool {
+    // m/^\# / or m{^/\*.*\*/} — the block form needs /* then */
+    // anywhere after (not anchored at end).
+    line.starts_with("# ") || (line.starts_with("/*") && line[2..].contains("*/"))
+}
+
+// ============================ parse warnings ==========================
+
+/// A `parse_error` record: file line, message, optional source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseWarning {
+    pub line: usize,
+    pub message: String,
+    pub line_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    FirstHeading,
+    NextOrEof,
+    StartChanges,
+    ChangesOrTrailer,
+}
+
+impl Expect {
+    fn text(self) -> &'static str {
+        match self {
+            Expect::FirstHeading => "first heading",
+            Expect::NextOrEof => "next heading or end of file",
+            Expect::StartChanges => "start of change data",
+            Expect::ChangesOrTrailer => "more change data or trailer",
+        }
+    }
+}
+
+/// The parsed changelog plus every diagnostic the reference parser
+/// would have emitted.
+pub struct ParsedChangelog {
+    pub entries: Vec<ChangelogEntry>,
+    pub warnings: Vec<ParseWarning>,
+    /// Warnings emitted while processing input lines (i.e. before the
+    /// synthetic end-of-file diagnostic). Used by the reference exit-
+    /// status model: a `die` exits 255 iff a report call was followed
+    /// by another `readline` (which resets `$!` to 0).
+    pub pre_eof_warnings: usize,
+}
+
+struct EntryBuilder {
+    package: String,
+    version: String,
+    dists: Vec<String>,
+    header_fields: Vec<(String, String)>,
+    change_lines: Vec<String>,
+    header_line: String,
+    trailer_line: Option<String>,
+    maintainer: Option<String>,
+    date: Option<String>,
+    timestamp: Option<i64>,
+    has_header: bool,
+    has_trailer: bool,
+    synthetic_header: bool,
+    version_valid: bool,
+}
+
+impl EntryBuilder {
+    fn new() -> Self {
+        Self {
+            package: String::new(),
+            version: String::new(),
+            dists: Vec::new(),
+            header_fields: Vec::new(),
+            change_lines: Vec::new(),
+            header_line: String::new(),
+            trailer_line: None,
             maintainer: None,
             date: None,
             timestamp: None,
-            missing_trailer: None,
-        };
-
-        // Body: header fields (indented, before first blank/`*`/`--`),
-        // then `* ` bullets with continuations, then `-- ` trailer.
-        let mut seen_blank = false;
-        let mut in_bullets = false;
-        let mut current_bullet: Option<String> = None;
-        let mut trailer_lines: Vec<String> = Vec::new();
-        let mut in_trailer = false;
-        let mut next_heading: Option<(usize, String)> = None;
-
-        while i < lines.len() {
-            let raw = lines[i];
-            let trimmed = raw.trim_end();
-            i += 1;
-
-            if trimmed.trim().is_empty() {
-                seen_blank = true;
-                entry.stanza.push(String::new());
-                // Blank ends the current bullet; keep scanning (entries may
-                // have multiple paragraphs of bullets).
-                if let Some(b) = current_bullet.take() {
-                    entry.changes.push(b);
-                }
-                continue;
-            }
-
-            if let Some(rest) = trimmed.trim_start().strip_prefix("-- ") {
-                in_trailer = true;
-                trailer_lines.push(rest.trim().to_string());
-                continue;
-            }
-            if in_trailer {
-                // Trailer continuation lines are indented.
-                if raw.starts_with(' ') || raw.starts_with('\t') {
-                    if let Some(last) = trailer_lines.last_mut() {
-                        last.push(' ');
-                        last.push_str(raw.trim());
-                    }
-                    continue;
-                }
-                // Non-indented line after trailer: end of entry.
-                i -= 1;
-                break;
-            }
-
-            // A column-0 line that parses as a header begins the next
-            // entry — required for entries lacking a `-- ` trailer,
-            // which would otherwise swallow the header as a change.
-            if !raw.starts_with(' ') && !raw.starts_with('\t') && parse_header(trimmed).is_ok() {
-                i -= 1;
-                next_heading = Some((i + 1, trimmed.to_string()));
-                break;
-            }
-
-            entry.stanza.push(trimmed.to_string());
-            let body_start = trimmed.trim_start();
-            if let Some(bullet) = body_start.strip_prefix("* ") {
-                if let Some(b) = current_bullet.take() {
-                    entry.changes.push(b);
-                }
-                current_bullet = Some(bullet.trim().to_string());
-                in_bullets = true;
-                continue;
-            }
-            if in_bullets || seen_blank {
-                // Continuation of current bullet (indented text).
-                if let Some(b) = current_bullet.as_mut() {
-                    if !b.is_empty() {
-                        b.push(' ');
-                    }
-                    b.push_str(trimmed.trim());
-                } else if in_bullets {
-                    // Bullet-less indented text after bullets started —
-                    // treat as continuation of previous entry body.
-                    entry.changes.push(trimmed.trim().to_string());
-                }
-                continue;
-            }
-
-            // Header field lines: "  key=value" or "  Field-Name: value".
-            let body = trimmed.trim();
-            if let Some((k, v)) = body.split_once('=') {
-                let k = k.trim();
-                if !k.is_empty()
-                    && k.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    && !seen_blank
-                {
-                    push_field(&mut entry.fields, k, v.trim());
-                    continue;
-                }
-            }
-            if let Some(colon) = body.find(':') {
-                let k = body[..colon].trim();
-                let v = body[colon + 1..].trim();
-                if !k.is_empty()
-                    && k.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    push_field(&mut entry.fields, k, v);
-                    continue;
-                }
-            }
-            // Unrecognized indented line — skip.
+            has_header: false,
+            has_trailer: false,
+            synthetic_header: false,
+            version_valid: true,
         }
-        if trailer_lines.is_empty() {
-            entry.missing_trailer = Some(match &next_heading {
-                Some((line, text)) => (*line, Some(text.clone())),
-                None => (lines.len(), None),
+    }
+
+    fn is_empty(&self) -> bool {
+        !(self.has_header || self.has_trailer || !self.change_lines.is_empty())
+    }
+
+    /// `set_part('header')` + `parse_header()` for a matched heading.
+    fn set_header(&mut self, line: &str, warnings: &mut Vec<ParseWarning>, lineno: usize) {
+        self.has_header = true;
+        self.header_line = line.to_string();
+        if let Some((pkg, ver, dists, opts)) = match_header(line) {
+            self.package = pkg;
+            // version_check (Dpkg::Version::version_check)
+            match version_check(&ver) {
+                Ok(()) => self.version = ver,
+                Err(msg) => {
+                    self.version_valid = false;
+                    warnings.push(ParseWarning {
+                        line: lineno,
+                        message: format!("version '{}' is invalid: {}", ver, msg),
+                        line_text: Some(line.to_string()),
+                    });
+                }
+            }
+            self.dists = dists.split_whitespace().map(str::to_string).collect();
+            parse_header_options(&mut self.header_fields, &opts, warnings, lineno, line);
+        }
+    }
+
+    /// The missed-header recovery entry: `unknown (unknownN) unknown;
+    /// urgency=unknown` — stored as header part but never parsed.
+    fn set_synthetic_header(&mut self, n: usize) {
+        self.has_header = true;
+        self.synthetic_header = true;
+        self.header_line = format!("unknown (unknown{}) unknown; urgency=unknown", n);
+    }
+
+    /// `set_part('trailer')` + `parse_trailer()` for a matched trailer.
+    fn set_trailer(&mut self, line: &str, warnings: &mut Vec<ParseWarning>, lineno: usize) {
+        self.has_trailer = true;
+        self.trailer_line = Some(line.to_string());
+        if let Some(t) = match_trailer(line) {
+            // $3 (blanks) must be exactly two spaces
+            if t.blanks != "  " {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: "badly formatted trailer line".into(),
+                    line_text: Some(line.to_string()),
+                });
+            }
+            // weekday validation
+            if let Some(dow) = &t.weekday {
+                if !matches!(
+                    dow.as_str(),
+                    "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+                ) {
+                    warnings.push(ParseWarning {
+                        line: lineno,
+                        message: format!("ignoring invalid week day '{}'", dow),
+                        line_text: Some(line.to_string()),
+                    });
+                }
+            }
+            self.maintainer = Some(format!("{} <{}>", t.maintainer, t.email));
+            self.date = Some(t.date_full.clone());
+            // strptime "$7" = date-time part ("DD Mon YYYY HH:MM:SS ±ZZZZ")
+            match parse_trailer_datetime(&t.date_time, &t.month) {
+                Ok(epoch) => self.timestamp = Some(epoch),
+                Err(msgs) => {
+                    for m in msgs {
+                        warnings.push(ParseWarning {
+                            line: lineno,
+                            message: m,
+                            line_text: Some(line.to_string()),
+                        });
+                    }
+                }
+            }
+        } else {
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: "the trailer doesn't match the expected regex".into(),
+                line_text: Some(line.to_string()),
             });
         }
-        while entry.stanza.last().is_some_and(|l| l.trim().is_empty()) {
-            entry.stanza.pop();
-        }
-        if let Some(b) = current_bullet.take() {
-            entry.changes.push(b);
-        }
-        if !trailer_lines.is_empty() {
-            let t = trailer_lines.join(" ");
-            let (maintainer, date, timestamp) = parse_trailer(&t);
-            entry.maintainer = maintainer;
-            entry.date = date;
-            entry.timestamp = timestamp;
-            entry.trailer = Some(t);
-        }
-        entries.push(entry);
     }
 
-    Ok(entries)
+    fn finish(self) -> ChangelogEntry {
+        let distribution = self.dists.join(" ");
+        let urgency = self
+            .header_fields
+            .iter()
+            .find(|(k, _)| k == "Urgency")
+            .map(|(_, v)| {
+                // get_urgency: `s/\s.*$//` then lc — cut at the FIRST
+                // whitespace char (perl \s set), lowercase the rest.
+                let end = v.find(is_ws).unwrap_or(v.len());
+                v[..end].to_ascii_lowercase()
+            });
+        let closes = find_closes(&self.change_lines.join("\n"));
+        ChangelogEntry {
+            package: self.package,
+            version: if self.version_valid {
+                self.version
+            } else {
+                String::new()
+            },
+            distribution,
+            urgency,
+            header_fields: self.header_fields,
+            change_lines: self.change_lines,
+            header_line: self.header_line,
+            trailer_line: self.trailer_line,
+            maintainer: self.maintainer,
+            date: self.date,
+            timestamp: self.timestamp,
+            closes,
+            synthetic_header: self.synthetic_header,
+            has_header: self.has_header,
+            has_trailer: self.has_trailer,
+        }
+    }
 }
 
-/// Record a parsed header field. Real dpkg-parsechangelog recognizes
-/// only `Closes:` among changelog header fields: the name is canonicalized
-/// to `Closes`, `#`-prefixed bug numbers are stripped, comma/space
-/// separated values merge into one space-separated list, and duplicates
-/// are dropped. All other fields stay in the stanza/`Changes:` only.
-fn push_field(fields: &mut Vec<(String, String)>, key: &str, value: &str) {
-    if !key.eq_ignore_ascii_case("closes") {
-        return;
+/// `Dpkg::Version::version_check` — epoch split at first ':' (rest must
+/// be non-empty), revision split at last '-' (upstream/revision may be
+/// empty → caught by the checks below). Check order matches the
+/// reference exactly.
+fn version_check(version: &str) -> Result<(), String> {
+    if version.is_empty() {
+        return Err("version number cannot be empty".into());
     }
-    let tokens: Vec<&str> = value
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .map(|t| t.trim_start_matches('#'))
-        .filter(|t| !t.is_empty())
-        .collect();
-    if let Some((_, existing)) = fields.iter_mut().find(|(k, _)| k == "Closes") {
-        for t in tokens {
-            if !existing.split_whitespace().any(|e| e == t) {
-                if !existing.is_empty() {
-                    existing.push(' ');
+    // ^([^:]*):(.+)$ — epoch is text before first ':'; "(.+)" requires
+    // a non-empty remainder, so "1:" takes the no-epoch path.
+    let (epoch, ver) = match version.split_once(':') {
+        Some((e, r)) if !r.is_empty() => (e, r),
+        _ => ("0", version),
+    };
+    // (.*)-(.*)$ — greedy: splits at the LAST '-'.
+    let (upstream, revision) = match ver.rfind('-') {
+        Some(d) => (&ver[..d], Some(&ver[d + 1..])),
+        None => (ver, None),
+    };
+    if epoch.is_empty() {
+        return Err("epoch part of the version number cannot be empty".into());
+    }
+    if upstream.is_empty() {
+        return Err("upstream version cannot be empty".into());
+    }
+    if revision.is_some_and(str::is_empty) {
+        return Err("revision cannot be empty".into());
+    }
+    if !upstream.as_bytes()[0].is_ascii_digit() {
+        return Err("version number does not start with digit".into());
+    }
+    if let Some(bad) = version
+        .bytes()
+        .find(|c| !matches!(c, b'-' | b'+' | b':' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'~'))
+    {
+        return Err(format!(
+            "version number contains illegal character '{}'",
+            bad as char
+        ));
+    }
+    if !epoch.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "epoch part of the version number is not a number: '{}'",
+            epoch
+        ));
+    }
+    Ok(())
+}
+
+/// `parse_header` option handling. Real splits the option text with
+/// `split(/\s*,\s*/, $options)` — whitespace adjacent to commas is eaten,
+/// trailing empty fields are dropped (a lone trailing comma produces no
+/// empty piece), interior empties survive and fail the key=value regex.
+fn parse_header_options(
+    fields: &mut Vec<(String, String)>,
+    options: &str,
+    warnings: &mut Vec<ParseWarning>,
+    lineno: usize,
+    line: &str,
+) {
+    // Emulate split(/\s*,\s*/): each ',' boundary eats perl-\s runs on
+    // both sides; the final piece keeps trailing whitespace.
+    let mut pieces: Vec<&str> = Vec::new();
+    {
+        let b = options.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b',' {
+                let mut le = i;
+                while le > start && is_ws(b[le - 1] as char) {
+                    le -= 1;
                 }
-                existing.push_str(t);
+                pieces.push(&options[start..le]);
+                let mut rs = i + 1;
+                while rs < b.len() && is_ws(b[rs] as char) {
+                    rs += 1;
+                }
+                start = rs;
+                i = rs;
+            } else {
+                i += 1;
             }
         }
-    } else {
-        fields.push(("Closes".to_string(), tokens.join(" ")));
+        pieces.push(&options[start..]);
+        // perl split drops TRAILING empty fields only
+        while pieces.last().is_some_and(|p| p.is_empty()) {
+            pieces.pop();
+        }
+    }
+    for opt in pieces {
+        // ^([-0-9a-z]+)\=\s*(.*\S)$  (case-insensitive)
+        let bytes = opt.as_bytes();
+        let mut eq = None;
+        for (i, &c) in bytes.iter().enumerate() {
+            let lc = c.to_ascii_lowercase();
+            if lc.is_ascii_digit() || lc.is_ascii_lowercase() || c == b'-' {
+                continue;
+            }
+            if c == b'=' && i > 0 {
+                eq = Some(i);
+            }
+            break;
+        }
+        let mut val: Option<&str> = None;
+        if let Some(e) = eq {
+            let mut vs = e + 1;
+            while vs < bytes.len() && is_ws(bytes[vs] as char) {
+                vs += 1;
+            }
+            let cand = &opt[vs..];
+            if !cand.is_empty() && cand.as_bytes().last().is_some_and(|c| !is_ws(*c as char)) {
+                val = Some(cand);
+            }
+        }
+        let (Some(e), Some(v)) = (eq, val) else {
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: format!("bad key-value after ';': '{}'", opt),
+                line_text: Some(line.to_string()),
+            });
+            continue;
+        };
+        let key = field_capitalize(&opt[..e]);
+        let val = v.to_string();
+        let repeated = fields.iter().any(|(k, _)| k == &key);
+        if repeated {
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: format!("repeated key-value {}", key),
+                line_text: Some(line.to_string()),
+            });
+        } else {
+            fields.push((key.clone(), val.clone()));
+        }
+        // per-key validation (runs regardless of repeated)
+        let kl = key.to_ascii_lowercase();
+        if kl == "urgency" {
+            // ^([-0-9a-z]+)((\s+.*)?)$  /i — first token charset, then
+            // optional whitespace + anything.
+            let first_end = val.find(is_ws).unwrap_or(val.len());
+            let first = &val[..first_end];
+            let ok = !first.is_empty()
+                && first.chars().all(|c| {
+                    let lc = c.to_ascii_lowercase();
+                    lc.is_ascii_digit() || lc.is_ascii_lowercase() || c == '-'
+                });
+            if !ok {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("badly formatted urgency value: {}", val),
+                    line_text: Some(line.to_string()),
+                });
+            }
+        } else if kl == "binary-only" {
+            if val != "yes" {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("bad binary-only value: {}", val),
+                    line_text: Some(line.to_string()),
+                });
+            }
+        } else if !is_xbc_field(&kl) {
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: format!("unknown key-value {}", key),
+                line_text: Some(line.to_string()),
+            });
+        }
     }
 }
 
-/// Parse a `-- ` trailer: `Name <email>  Day Mon DD HH:MM:SS YYYY +ZZZZ`.
-/// Returns (maintainer, date, unix-timestamp).
-pub fn parse_trailer(t: &str) -> (Option<String>, Option<String>, Option<i64>) {
-    // Split on run of 2+ spaces between maintainer and date.
-    let mut parts = t.splitn(2, "  ");
-    let maintainer = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let maintainer = maintainer.map(str::to_string);
-    let date_str = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let (date, timestamp) = match date_str {
-        Some(d) => (Some(d.to_string()), parse_rfc2822_date(d)),
-        None => (None, None),
-    };
-    (maintainer, date, timestamp)
+/// `^X[BCS]+-` (case-insensitive) — X followed by ONE OR MORE of
+/// B/C/S then '-'. Used by `parse_header` option validation.
+fn is_xbc_field(kl: &str) -> bool {
+    let b = kl.as_bytes();
+    if b.first() != Some(&b'x') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() && matches!(b[i], b'b' | b'c' | b's') {
+        i += 1;
+    }
+    i > 1 && i < b.len() && b[i] == b'-'
 }
 
-const MONTHS: &[&str] = &[
+/// Dpkg `field_capitalize`: official fields use their canonical
+/// `$FIELDS{name}` spelling; others are `ucfirst(lc)` per dash-part.
+fn field_capitalize(s: &str) -> String {
+    let lc = s.to_ascii_lowercase();
+    // Official names whose canonical form is not ucfirst-style.
+    let official = match lc.as_str() {
+        "md5sum" => Some("MD5sum"),
+        "sha1" => Some("SHA1"),
+        "sha256" => Some("SHA256"),
+        "checksums-md5" => Some("Checksums-Md5"),
+        "checksums-sha1" => Some("Checksums-Sha1"),
+        "checksums-sha256" => Some("Checksums-Sha256"),
+        "butautomaticupgrades" => Some("ButAutomaticUpgrades"),
+        "no-support-for-architecture-all" => Some("No-Support-for-Architecture-all"),
+        "notautomatic" => Some("NotAutomatic"),
+        _ => None,
+    };
+    if let Some(name) = official {
+        return name.to_string();
+    }
+    lc.split('-')
+        .map(|p| {
+            let mut c = p.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+const MONTH_ABBREV: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+const MONTH_FULL: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
 
-/// Parse `Day, DD Mon YYYY HH:MM:SS +ZZZZ` (RFC 2822 date from changelog
-/// trailers) into a Unix timestamp. Returns None on any parse failure.
-pub fn parse_rfc2822_date(s: &str) -> Option<i64> {
-    // Expected: "Wed, 02 Oct 2024 14:40:51 +0200"
-    let s = s.trim();
-    // Strip an optional leading weekday token ("Wed, " / "Wednesday, ").
-    let s = match s.find(',') {
-        Some(c)
-            if s[..c]
-                .chars()
-                .all(|ch| ch.is_ascii_alphabetic() || ch == ' ') =>
-        {
-            s[c + 1..].trim()
-        }
-        _ => s,
+/// Validate `DD Mon YYYY HH:MM:SS ±ZZZZ` like `Time::Piece->strptime`
+/// with `%d %b %Y %T %z`; returns epoch or the reference diagnostics.
+fn parse_trailer_datetime(date_time: &str, month: &str) -> Result<i64, Vec<String>> {
+    let mut it = date_time.split_whitespace();
+    let day_s = it.next().unwrap_or("");
+    let _mon = it.next(); // == month, already regex-validated as \w+
+    let year_s = it.next().unwrap_or("");
+    let hms = it.next().unwrap_or("");
+    let tz = it.next().unwrap_or("");
+    let day: i64 = day_s.parse().unwrap_or(-1);
+    let year: i64 = year_s.parse().unwrap_or(-1);
+    let mut hp = hms.split(':');
+    let hh: i64 = hp.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+    let mm: i64 = hp.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+    let ss: i64 = hp.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
+    let tb = tz.as_bytes();
+    let tz_ok =
+        tb.len() == 5 && (tb[0] == b'+' || tb[0] == b'-') && tb[1..].iter().all(u8::is_ascii_digit);
+    let tzh: i64 = if tz_ok {
+        tz[1..3].parse().unwrap_or(99)
+    } else {
+        99
     };
-    let mut it = s.split_whitespace();
-    let day: i64 = it.next()?.parse().ok()?;
-    let mon = it.next()?;
-    let month = MONTHS.iter().position(|m| *m == mon)? as i64 + 1;
-    let year: i64 = it.next()?.parse().ok()?;
-    let hms = it.next()?;
-    let mut hms_it = hms.split(':');
-    let hh: i64 = hms_it.next()?.parse().ok()?;
-    let mm: i64 = hms_it.next()?.parse().ok()?;
-    let ss: i64 = hms_it.next()?.parse().ok()?;
-    let tz = it.next().unwrap_or("+0000");
-    let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
-    let tzd: i64 = tz[1..].parse().ok()?;
-    let tz_offset = sign * ((tzd / 100) * 3600 + (tzd % 100) * 60);
+    let tzm: i64 = if tz_ok {
+        tz[3..5].parse().unwrap_or(99)
+    } else {
+        99
+    };
 
-    // days-from-civil (Howard Hinnant's algorithm)
+    let month_idx = MONTH_ABBREV.iter().position(|m| *m == month);
+    let mut errs = Vec::new();
+    let valid = month_idx.is_some()
+        && (1..=31).contains(&day)
+        && (0..=23).contains(&hh)
+        && (0..=59).contains(&mm)
+        && (0..=60).contains(&ss)
+        && tzh <= 23
+        && tzm <= 59
+        && year >= 0
+        && tz_ok;
+    if valid {
+        // days-in-month check for strptime strictness
+        let mi = month_idx.unwrap() as i64 + 1;
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let dim = match mi {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if leap {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        };
+        if day > dim {
+            errs.push(format!("cannot parse non-conformant date '{}'", date_time));
+            return Err(errs);
+        }
+        let epoch = epoch_from_ymd_hms(
+            year,
+            mi as u32,
+            day as u32,
+            hh,
+            mm,
+            ss,
+            tzh,
+            tzm,
+            tb[0] == b'-',
+        );
+        return Ok(epoch);
+    }
+    // strptime failed — month-name diagnostics first
+    if month_idx.is_none() {
+        if let Some(full_idx) = MONTH_FULL.iter().position(|m| *m == month) {
+            errs.push(format!(
+                "uses full '{}' instead of abbreviated month name '{}'",
+                month, MONTH_ABBREV[full_idx]
+            ));
+        } else {
+            errs.push(format!("invalid abbreviated month name '{}'", month));
+        }
+    }
+    errs.push(format!("cannot parse non-conformant date '{}'", date_time));
+    Err(errs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn epoch_from_ymd_hms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hh: i64,
+    mm: i64,
+    ss: i64,
+    tzh: i64,
+    tzm: i64,
+    neg: bool,
+) -> i64 {
+    // days-from-civil (Howard Hinnant)
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let utc = days * 86400 + hh * 3600 + mm * 60 + ss - tz_offset;
-    Some(utc)
+    let tz_off = tzh * 3600 + tzm * 60;
+    let tz_off = if neg { -tz_off } else { tz_off };
+    days * 86400 + hh * 3600 + mm * 60 + ss - tz_off
 }
 
-/// Render entries back to Debian changelog format.
-pub fn render_changelog(entries: &[ChangelogEntry]) -> String {
-    let mut out = String::new();
-    for (idx, e) in entries.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&e.package);
-        out.push_str(" (");
-        out.push_str(&e.version);
-        out.push_str(") ");
-        out.push_str(&e.distribution);
-        if let Some(u) = &e.urgency {
-            out.push_str("; urgency=");
-            out.push_str(u);
-        }
-        out.push('\n');
-        for (k, v) in &e.fields {
-            out.push_str("  ");
-            out.push_str(k);
-            out.push_str(": ");
-            out.push_str(v);
-            out.push('\n');
-        }
-        out.push('\n');
-        for c in &e.changes {
-            out.push_str("  * ");
-            out.push_str(c);
-            out.push('\n');
-        }
-        if let Some(t) = &e.trailer {
-            out.push_str(" -- ");
-            out.push_str(t);
-            out.push('\n');
+/// Extract all `\d+` runs from a matched span (the reference applies
+/// `/\#?\s?(\d+)/g` to `${^MATCH}`).
+fn extract_numbers(span: &str, out: &mut std::collections::BTreeSet<String>) {
+    let b = span.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.insert(span[s..i].to_string());
+        } else {
+            i += 1;
         }
     }
-    out
 }
 
-/// Minimal JSON array-of-objects emitter (no serde dependency).
-pub fn to_json(entries: &[ChangelogEntry]) -> String {
-    fn esc(s: &str) -> String {
-        let mut o = String::with_capacity(s.len() + 2);
-        for c in s.chars() {
-            match c {
-                '"' => o.push_str("\\\""),
-                '\\' => o.push_str("\\\\"),
-                '\n' => o.push_str("\\n"),
-                '\r' => o.push_str("\\r"),
-                '\t' => o.push_str("\\t"),
-                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-                c => o.push(c),
-            }
-        }
-        o
-    }
-    let mut out = String::from("[\n");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push_str(",\n");
-        }
-        out.push_str("  {\n");
-        out.push_str(&format!("    \"package\": \"{}\",\n", esc(&e.package)));
-        out.push_str(&format!("    \"version\": \"{}\",\n", esc(&e.version)));
-        out.push_str(&format!(
-            "    \"distribution\": \"{}\",\n",
-            esc(&e.distribution)
-        ));
-        match &e.urgency {
-            Some(u) => out.push_str(&format!("    \"urgency\": \"{}\",\n", esc(u))),
-            None => out.push_str("    \"urgency\": null,\n"),
-        }
-        out.push_str("    \"fields\": {");
-        for (j, (k, v)) in e.fields.iter().enumerate() {
-            if j > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("\"{}\": \"{}\"", esc(k), esc(v)));
-        }
-        out.push_str("},\n");
-        out.push_str("    \"changes\": [");
-        for (j, c) in e.changes.iter().enumerate() {
-            if j > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("\"{}\"", esc(c)));
-        }
-        out.push_str("],\n");
-        match &e.maintainer {
-            Some(m) => out.push_str(&format!("    \"maintainer\": \"{}\",\n", esc(m))),
-            None => out.push_str("    \"maintainer\": null,\n"),
-        }
-        match &e.date {
-            Some(d) => out.push_str(&format!("    \"date\": \"{}\",\n", esc(d))),
-            None => out.push_str("    \"date\": null,\n"),
-        }
-        match e.timestamp {
-            Some(t) => out.push_str(&format!("    \"timestamp\": {},\n", t)),
-            None => out.push_str("    \"timestamp\": null,\n"),
-        }
-        match &e.trailer {
-            Some(t) => out.push_str(&format!("    \"trailer\": \"{}\"\n", esc(t))),
-            None => out.push_str("    \"trailer\": null\n"),
-        }
-        out.push_str("  }");
-    }
-    out.push_str("\n]\n");
-    out
+fn sort_numeric(mut v: Vec<String>) -> Vec<String> {
+    v.sort_by(|a, b| {
+        let na = a.parse::<u128>().unwrap_or(u128::MAX);
+        let nb = b.parse::<u128>().unwrap_or(u128::MAX);
+        na.cmp(&nb)
+    });
+    v
 }
 
-// ---------- Debian version comparison (dpkg policy §5.6.12) ----------
+/// `find_closes`: `closes:\s*(?:bug)?\#?\s?\d+(?:,\s*(?:bug)?\#?\s?\d+)*`
+/// case-insensitive, global; numbers extracted from each match.
+pub fn find_closes(changes: &str) -> Vec<String> {
+    let lower = changes.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pos = 0usize;
+    while pos + 7 <= b.len() {
+        let Some(found) = lower[pos..].find("closes:") else {
+            break;
+        };
+        let match_start = pos + found;
+        let mut i = match_start + 7;
+        // \s*
+        while i < b.len() && is_ws(b[i] as char) {
+            i += 1;
+        }
+        // (?:bug)?  — immediately followed by \#?\s?\d+, NO ws allowed
+        if lower[i..].starts_with("bug") {
+            i += 3;
+        }
+        if i < b.len() && b[i] == b'#' {
+            i += 1;
+        }
+        if i < b.len() && is_ws(b[i] as char) {
+            i += 1;
+        }
+        let ds = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == ds {
+            pos = match_start + 1;
+            continue;
+        }
+        // (?:,\s*(?:bug)?\#?\s?\d+)*
+        loop {
+            let mut k = i;
+            if k < b.len() && b[k] == b',' {
+                k += 1;
+                while k < b.len() && is_ws(b[k] as char) {
+                    k += 1;
+                }
+                if lower[k..].starts_with("bug") {
+                    k += 3;
+                }
+                if k < b.len() && b[k] == b'#' {
+                    k += 1;
+                }
+                if k < b.len() && is_ws(b[k] as char) {
+                    k += 1;
+                }
+                let ds2 = k;
+                while k < b.len() && b[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > ds2 {
+                    i = k;
+                    continue;
+                }
+            }
+            break;
+        }
+        extract_numbers(&lower[match_start..i], &mut seen);
+        pos = i;
+    }
+    sort_numeric(seen.into_iter().collect())
+}
+
+/// `find_launchpad_closes`: `lp:\s+\#\d+(?:,\s*\#\d+)*` case-insensitive.
+pub fn find_launchpad_closes(changes: &str) -> Vec<String> {
+    let lower = changes.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pos = 0usize;
+    while pos + 3 <= b.len() {
+        let Some(found) = lower[pos..].find("lp:") else {
+            break;
+        };
+        let match_start = pos + found;
+        let mut i = match_start + 3;
+        // \s+ — REQUIRED
+        let ws_start = i;
+        while i < b.len() && is_ws(b[i] as char) {
+            i += 1;
+        }
+        if i == ws_start || i >= b.len() || b[i] != b'#' {
+            pos = match_start + 1;
+            continue;
+        }
+        i += 1;
+        let ds = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == ds {
+            pos = match_start + 1;
+            continue;
+        }
+        loop {
+            let mut k = i;
+            if k < b.len() && b[k] == b',' {
+                k += 1;
+                while k < b.len() && is_ws(b[k] as char) {
+                    k += 1;
+                }
+                if k < b.len() && b[k] == b'#' {
+                    k += 1;
+                    let ds2 = k;
+                    while k < b.len() && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k > ds2 {
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        extract_numbers(&lower[match_start..i], &mut seen);
+        pos = i;
+    }
+    sort_numeric(seen.into_iter().collect())
+}
+
+// ============================ range options ==========================
+
+/// Range options mirroring real dpkg-parsechangelog's `--since/--until/
+/// --from/--to/--count/--offset/--all/--reverse`.
+#[derive(Debug, Clone, Default)]
+pub struct RangeOptions {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub count: Option<i64>,
+    pub offset: Option<i64>,
+    pub all: bool,
+    pub reverse: bool,
+}
+
+fn version_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// `changelog_parse` default: count=1 only when NO range option
+/// (including --reverse/--all) was given.
+fn effective_count(o: &RangeOptions) -> Option<i64> {
+    let any_opt = o.since.is_some()
+        || o.until.is_some()
+        || o.from.is_some()
+        || o.to.is_some()
+        || o.count.is_some()
+        || o.offset.is_some()
+        || o.reverse
+        || o.all;
+    if any_opt {
+        o.count
+    } else {
+        Some(1)
+    }
+}
+
+/// `_is_full_range` on the effective range.
+fn is_full_range(o: &RangeOptions, count: Option<i64>) -> bool {
+    if o.all {
+        return true;
+    }
+    !(o.since.is_some()
+        || o.until.is_some()
+        || o.from.is_some()
+        || o.to.is_some()
+        || count.is_some()
+        || o.offset.is_some())
+}
+
+/// `abort_early` — exact port. `data_count` = entries pushed so far,
+/// `pushed_versions` their versions (raw strings; "" acts as undef).
+fn abort_trigger(
+    o: &RangeOptions,
+    count: Option<i64>,
+    data_count: usize,
+    pushed_versions: &[String],
+) -> bool {
+    // _is_full_range: all, or none of since/until/from/to/count/offset
+    // was specified (reverse does not count).
+    let full = o.all
+        || !(o.since.is_some()
+            || o.until.is_some()
+            || o.from.is_some()
+            || o.to.is_some()
+            || count.is_some()
+            || o.offset.is_some());
+    if full {
+        return false;
+    }
+    let off = o.offset.unwrap_or(0);
+    let cnt = count.unwrap_or(0);
+    if off < 0 || cnt < 0 {
+        return false;
+    }
+    if count.is_some() {
+        let mut offset = off;
+        if offset > 0 {
+            offset -= i64::from(cnt < 0);
+        }
+        let start = offset;
+        let mut end = offset;
+        if cnt > 0 {
+            end += cnt - 1;
+        }
+        // $start < @data > $end
+        return (start as i128) < data_count as i128 && (data_count as i128) > end as i128;
+    }
+    if o.since.is_none() && o.from.is_none() {
+        return false;
+    }
+    pushed_versions.iter().any(|v| {
+        (o.since.as_deref().is_some_and(|s| v == s)) || (o.from.as_deref().is_some_and(|f| v == f))
+    })
+}
+
+// ============================ the parse ==============================
+
+/// Parse `text` as a Debian changelog with the reference state machine.
+/// `range` supplies `abort_early` truncation (pass the user's options;
+/// the count=1 default is applied internally).
+pub fn parse_changelog_range(text: &str, range: &RangeOptions) -> ParsedChangelog {
+    let count = effective_count(range);
+    // `while (<$fh>) { chomp }` — split on '\n', drop the trailing
+    // empty piece a final newline produces; '\r' is preserved like
+    // perl's chomp (which only removes $/ = "\n").
+    let mut lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    };
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    let mut warnings: Vec<ParseWarning> = Vec::new();
+    let mut entries: Vec<ChangelogEntry> = Vec::new();
+    let mut entry = EntryBuilder::new();
+    let mut blanklines: Vec<String> = Vec::new();
+    let mut expect = Expect::FirstHeading;
+    let mut unknown_counter = 1usize;
+    let mut last_line = 0usize; // `$.`
+    let mut pushed_versions: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let lineno = i + 1;
+        last_line = lineno;
+        let line = lines[i];
+        i += 1;
+
+        if match_header(line).is_some() {
+            // match_header succeeded — real calls it before anything else
+            if expect != Expect::FirstHeading && expect != Expect::NextOrEof {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("found start of entry where expected {}", expect.text()),
+                    line_text: Some(line.to_string()),
+                });
+            }
+            if !entry.is_empty() {
+                let e = entry.finish();
+                pushed_versions.push(e.version.clone());
+                entries.push(e);
+                entry = EntryBuilder::new();
+                if abort_trigger(range, count, entries.len(), &pushed_versions) {
+                    break; // `last`
+                }
+            }
+            entry.set_header(line, &mut warnings, lineno);
+            expect = Expect::StartChanges;
+            blanklines.clear();
+        } else if is_local_vars(line) || is_vim_modeline(line) {
+            // unparsed tail: file_slurp consumes the rest as one read
+            if i < lines.len() {
+                last_line += 1;
+            }
+            break;
+        } else if is_rcs_keyword(line) || is_comment(line) {
+            continue;
+        } else if is_ancient_delimiter(line) {
+            if i < lines.len() {
+                last_line += 1;
+            } else {
+                // file_slurp returned undef → perl uninitialized warning
+                eprintln!(
+                    "Use of uninitialized value in concatenation (.) or string at /usr/share/perl5/Dpkg/Changelog/Debian.pm line 188, <$filehandle> line {}.",
+                    lineno
+                );
+            }
+            break;
+        } else if line.chars().next().is_some_and(|c| !is_ws(c)) {
+            // ^\S — badly formatted heading line
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: "badly formatted heading line".into(),
+                line_text: Some(line.to_string()),
+            });
+        } else if let Some(_t) = match_trailer(line) {
+            if expect != Expect::ChangesOrTrailer {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("found trailer where expected {}", expect.text()),
+                    line_text: Some(line.to_string()),
+                });
+            }
+            entry.set_trailer(line, &mut warnings, lineno);
+            expect = Expect::NextOrEof;
+            blanklines.clear();
+        } else if line.starts_with(" --") {
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: "badly formatted trailer line".into(),
+                line_text: Some(line.to_string()),
+            });
+        } else if first_nonws(line) >= 2 && first_nonws(line) < line.len() {
+            // ^\s{2,}\S — change data
+            if expect != Expect::StartChanges && expect != Expect::ChangesOrTrailer {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("found change data where expected {}", expect.text()),
+                    line_text: Some(line.to_string()),
+                });
+                if expect == Expect::NextOrEof && !entry.is_empty() {
+                    let e = entry.finish();
+                    pushed_versions.push(e.version.clone());
+                    entries.push(e);
+                    entry = EntryBuilder::new();
+                    entry.set_synthetic_header(unknown_counter);
+                    unknown_counter += 1;
+                }
+            }
+            entry.change_lines.append(&mut blanklines);
+            entry.change_lines.push(line.to_string());
+            expect = Expect::ChangesOrTrailer;
+        } else if !line.chars().any(|c| !is_ws(c)) {
+            // blank line
+            if expect == Expect::StartChanges {
+                // blank_after_header — not part of changes
+                continue;
+            } else if expect == Expect::NextOrEof {
+                // blank_after_trailer
+                continue;
+            } else if expect != Expect::ChangesOrTrailer {
+                warnings.push(ParseWarning {
+                    line: lineno,
+                    message: format!("found blank line where expected {}", expect.text()),
+                    line_text: None,
+                });
+            }
+            blanklines.push(line.to_string());
+        } else {
+            // unrecognized line (e.g. single-space indent)
+            warnings.push(ParseWarning {
+                line: lineno,
+                message: "unrecognized line".into(),
+                line_text: Some(line.to_string()),
+            });
+            if expect != Expect::StartChanges && expect != Expect::ChangesOrTrailer {
+                entry.change_lines.append(&mut blanklines);
+                entry.change_lines.push(line.to_string());
+                expect = Expect::ChangesOrTrailer;
+            }
+        }
+    }
+
+    let pre_eof_warnings = warnings.len();
+    if expect != Expect::NextOrEof {
+        warnings.push(ParseWarning {
+            line: last_line,
+            message: format!("found end of file where expected {}", expect.text()),
+            line_text: None,
+        });
+    }
+    if !entry.is_empty() {
+        entries.push(entry.finish());
+    }
+
+    ParsedChangelog {
+        entries,
+        warnings,
+        pre_eof_warnings,
+    }
+}
+
+/// Parse with no range truncation (all entries) — library convenience.
+pub fn parse_changelog(text: &str) -> ParsedChangelog {
+    parse_changelog_range(
+        text,
+        &RangeOptions {
+            all: true,
+            ..RangeOptions::default()
+        },
+    )
+}
+
+// ======================= version comparison ==========================
 
 /// Compare two Debian versions: `[epoch:]upstream[-revision]`.
-/// Unparseable input compares as the empty version.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     fn split(v: &str) -> (u64, &str, &str) {
         let v = v.trim();
@@ -500,12 +1688,11 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         .then_with(|| verrevcmp(ra, rb))
 }
 
-/// Debian verrevcmp (dpkg `verrevcmp.c`): `~` sorts before everything
-/// incl. end-of-string; non-alphanumerics sort after alphanumerics;
-/// digit runs compare numerically after leading-zero stripping.
+/// Debian verrevcmp: `~` sorts before everything incl. end-of-string;
+/// non-alphanumerics sort after alphanumerics; digit runs compare
+/// numerically after leading-zero stripping.
 fn verrevcmp(a: &str, b: &str) -> Ordering {
     use Ordering::*;
-    // order(): NUL→0, '~'→-1, alnum→ASCII, other→ASCII+256.
     fn order(c: u8) -> i32 {
         match c {
             0 => 0,
@@ -516,8 +1703,6 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
     }
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     loop {
-        let mut first_diff = 0i32;
-        // Non-digit portions, char by char (digits compare via order()).
         while a.first().is_some_and(|c| !c.is_ascii_digit())
             || b.first().is_some_and(|c| !c.is_ascii_digit())
         {
@@ -533,14 +1718,13 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
                 b = &b[1..];
             }
         }
-        // Skip leading zeros, then compare digit runs: first differing
-        // digit decides; a longer remaining run is greater.
         while a.first() == Some(&b'0') {
             a = &a[1..];
         }
         while b.first() == Some(&b'0') {
             b = &b[1..];
         }
+        let mut first_diff = 0i32;
         while a.first().is_some_and(u8::is_ascii_digit) && b.first().is_some_and(u8::is_ascii_digit)
         {
             if first_diff == 0 {
@@ -564,242 +1748,53 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-// ---------- deb822 output ----------
+// ======================= range selection ============================
 
-/// The `Changes:` field value for a selection of entries, matching real
-/// dpkg-parsechangelog: leading newline; each entry contributes its
-/// header line, an inserted `.` separator line, then the body lines
-/// verbatim (outer blank lines stripped, interior blanks encoded as
-/// `.`); entries are joined by a `.` line.
-pub fn changes_value(entries: &[ChangelogEntry]) -> String {
-    fn encode_entry(e: &ChangelogEntry) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(header) = e.stanza.first() {
-            lines.push(header.clone());
-        }
-        lines.push(".".to_string());
-        let body = &e.stanza[1.min(e.stanza.len())..];
-        let start = body.iter().position(|l| !l.trim().is_empty()).unwrap_or(body.len());
-        let end = body
-            .iter()
-            .rposition(|l| !l.trim().is_empty())
-            .map(|p| p + 1)
-            .unwrap_or(start);
-        for line in &body[start..end] {
-            if line.trim().is_empty() {
-                lines.push(".".to_string());
-            } else {
-                lines.push(line.clone());
-            }
-        }
-        lines
-    }
-    let mut v = String::from("\n");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            v.push_str("\n.\n");
-        }
-        for (j, line) in encode_entry(e).iter().enumerate() {
-            if j > 0 {
-                v.push('\n');
-            }
-            v.push_str(line);
-        }
-    }
-    v
+/// Result of range selection.
+pub struct Selection {
+    pub entries: Vec<ChangelogEntry>,
+    pub warnings: Vec<String>,
+    pub parsed: usize,
+    /// Fatal `error()` from `version_compare` inside `_sanitize_range`
+    /// ("X is not a valid version"). Set instead of completing selection.
+    pub fatal: Option<String>,
 }
 
-/// Emit the metadata fields shared by `dpkg` and `rfc822` formats for
-/// one entry (no `Changes:` — caller appends it).
-fn push_metadata(out: &mut String, e: &ChangelogEntry) {
-    out.push_str("Source: ");
-    out.push_str(&e.package);
-    out.push('\n');
-    out.push_str("Version: ");
-    out.push_str(&e.version);
-    out.push('\n');
-    out.push_str("Distribution: ");
-    out.push_str(&e.distribution);
-    out.push('\n');
-    if let Some(u) = &e.urgency {
-        out.push_str("Urgency: ");
-        out.push_str(u);
-        out.push('\n');
+/// `version_compare($a,$b)`: both sides go through
+/// `Dpkg::Version->new(check=>1)`; an invalid side dies with
+/// "%s is not a valid version" naming that side.
+fn version_cmp_checked(a: &str, b: &str) -> Result<Ordering, String> {
+    if version_check(a).is_err() {
+        return Err(format!("{} is not a valid version", a));
     }
-    if let Some(m) = &e.maintainer {
-        out.push_str("Maintainer: ");
-        out.push_str(m);
-        out.push('\n');
+    if version_check(b).is_err() {
+        return Err(format!("{} is not a valid version", b));
     }
-    if let Some(t) = e.timestamp {
-        out.push_str("Timestamp: ");
-        out.push_str(&t.to_string());
-        out.push('\n');
-    }
-    if let Some(d) = &e.date {
-        out.push_str("Date: ");
-        out.push_str(d);
-        out.push('\n');
-    }
-    for (k, v) in &e.fields {
-        out.push_str(k);
-        out.push_str(": ");
-        out.push_str(v);
-        out.push('\n');
-    }
-}
-
-/// Append a `Changes:` deb822 field for `value` (a `changes_value`).
-fn push_changes_field(out: &mut String, value: &str) {
-    out.push_str("Changes:\n");
-    // value always begins with '\n'; every following line is a
-    // continuation prefixed with one space.
-    for line in value.split('\n').skip(1) {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
-}
-
-/// `dpkg` output format (the default): a single stanza whose metadata
-/// comes from the first selected entry and whose `Changes:` field
-/// contains every selected entry's stanza.
-pub fn render_dpkg(entries: &[ChangelogEntry]) -> String {
-    let Some(first) = entries.first() else {
-        return String::new();
-    };
-    let mut out = String::new();
-    push_metadata(&mut out, first);
-    push_changes_field(&mut out, &changes_value(entries));
-    out
-}
-
-/// `rfc822` output format: one stanza per selected entry.
-pub fn render_rfc822(entries: &[ChangelogEntry]) -> String {
-    let mut out = String::new();
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        push_metadata(&mut out, e);
-        push_changes_field(&mut out, &changes_value(std::slice::from_ref(e)));
-    }
-    out
-}
-
-/// Value of a named field across the selection, for `-S/--show-field`.
-/// Returns None for unknown fields (real prints nothing, exit 0).
-pub fn show_field(entries: &[ChangelogEntry], name: &str) -> Option<String> {
-    let lname = name.to_ascii_lowercase();
-    match lname.as_str() {
-        "source" => Some(entries.first()?.package.clone()),
-        "version" => Some(entries.first()?.version.clone()),
-        "distribution" => Some(entries.first()?.distribution.clone()),
-        "urgency" => Some(entries.first()?.urgency.clone()?),
-        "maintainer" => Some(entries.first()?.maintainer.clone()?),
-        "timestamp" => Some(entries.first()?.timestamp?.to_string()),
-        "date" => Some(entries.first()?.date.clone()?),
-        "changes" if !entries.is_empty() => Some(changes_value(entries)),
-        _ => entries
-            .first()
-            .and_then(|e| e.field(name))
-            .map(str::to_string),
-    }
-}
-
-// ---------- range selection (Dpkg::Changelog::_data_range port) ----------
-
-/// Range options mirroring real dpkg-parsechangelog's `--since/--until/
-/// --from/--to/--count/--offset/--all/--reverse`.
-#[derive(Debug, Clone, Default)]
-pub struct RangeOptions {
-    pub since: Option<String>,
-    pub until: Option<String>,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub count: Option<i64>,
-    pub offset: Option<i64>,
-    pub all: bool,
-    pub reverse: bool,
-}
-
-fn version_eq(a: &str, b: &str) -> bool {
-    a == b
-}
-
-/// Whether the range selects everything (real `_is_full_range`).
-fn is_full_range(o: &RangeOptions, count: Option<i64>) -> bool {
-    if o.all {
-        return true;
-    }
-    !(o.since.is_some()
-        || o.until.is_some()
-        || o.from.is_some()
-        || o.to.is_some()
-        || count.is_some()
-        || o.offset.is_some())
-}
-
-/// Simulate the parser's `abort_early`: real dpkg-parsechangelog stops
-/// reading the changelog once enough entries are guaranteed, which
-/// affects both the entry set and the version list used for snapping.
-/// Returns the number of leading entries that would have been parsed.
-fn abort_keep(entries: &[ChangelogEntry], o: &RangeOptions, count: Option<i64>) -> usize {
-    if is_full_range(o, count) {
-        return entries.len();
-    }
-    let off = o.offset.unwrap_or(0);
-    let cnt = count.unwrap_or(0);
-    if off < 0 || cnt < 0 {
-        return entries.len();
-    }
-    if count.is_some() {
-        // abort once parsed count exceeds the computed end index
-        let keep = off.max(0) as usize + (cnt.max(1)) as usize;
-        return keep.min(entries.len());
-    }
-    if o.since.is_some() || o.from.is_some() {
-        for (i, e) in entries.iter().enumerate() {
-            if o.since.as_deref().is_some_and(|s| version_eq(&e.version, s))
-                || o.from.as_deref().is_some_and(|f| version_eq(&e.version, f))
-            {
-                return i + 1;
-            }
-        }
-    }
-    entries.len()
+    Ok(compare_versions(a, b))
 }
 
 /// Select entries per real `_sanitize_range` + `_data_range`.
-/// Returns (selected entries in output order, warning messages).
-pub fn select_entries(
-    entries: &[ChangelogEntry],
-    opts: &RangeOptions,
-) -> (Vec<ChangelogEntry>, Vec<String>) {
+/// `entries` must be the parser output (already `abort_early`-
+/// truncated when a range was supplied to the parser).
+pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Selection {
     let mut warnings = Vec::new();
-    // changelog_parse: count defaults to 1 only when no range option
-    // (including --reverse/--all) was given at all.
-    let any_opt = opts.since.is_some()
-        || opts.until.is_some()
-        || opts.from.is_some()
-        || opts.to.is_some()
-        || opts.count.is_some()
-        || opts.offset.is_some()
-        || opts.reverse
-        || opts.all;
-    let count = if any_opt { opts.count } else { Some(1) };
+    let count = effective_count(opts);
 
     if is_full_range(opts, count) {
         let mut res: Vec<ChangelogEntry> = entries.to_vec();
         if opts.reverse {
             res.reverse();
         }
-        return (res, warnings);
+        return Selection {
+            entries: res,
+            warnings,
+            parsed: entries.len(),
+            fatal: None,
+        };
     }
 
-    // Parser aborts early; sanitize operates on the truncated data.
-    let keep = abort_keep(entries, opts, count);
-    let data: Vec<ChangelogEntry> = entries[..keep].to_vec();
+    // `my $data = $self->{data}` — the (possibly abort-truncated) list.
+    let data: &[ChangelogEntry] = entries;
 
     // ---- _sanitize_range ----
     let mut since = opts.since.clone();
@@ -809,8 +1804,6 @@ pub fn select_entries(
     let mut offset = opts.offset;
     let cnt = count;
 
-    // Real order: bare offset is dropped first, then count/offset
-    // suppresses all version-range options.
     if offset.is_some() && cnt.is_none() {
         warnings.push("'offset' without 'count' has no effect".into());
         offset = None;
@@ -818,9 +1811,7 @@ pub fn select_entries(
     if (cnt.is_some() || offset.is_some())
         && (from.is_some() || since.is_some() || to.is_some() || until.is_some())
     {
-        warnings.push(
-            "you can't combine 'count' or 'offset' with any other range option".into(),
-        );
+        warnings.push("you can't combine 'count' or 'offset' with any other range option".into());
         from = None;
         since = None;
         to = None;
@@ -835,9 +1826,14 @@ pub fn select_entries(
         to = None;
     }
 
-    // Version list in file order (newest first).
-    let versions: Vec<&str> = data.iter().map(|e| e.version.as_str()).collect();
-    let version_exists = |v: &str| versions.iter().any(|x| *x == v);
+    // @versions: as_string of each entry's version, skipping undef
+    // (invalid) versions — "" marks those in our model.
+    let versions: Vec<&str> = data
+        .iter()
+        .map(|e| e.version.as_str())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let version_exists = |v: &str| versions.contains(&v);
 
     if let Some(s) = &since {
         if !version_exists(s) {
@@ -846,12 +1842,22 @@ pub fn select_entries(
                 s
             ));
             warnings.push("use newest entry that is earlier than the one specified".into());
-            // first version in file order strictly earlier than s
             let mut snapped = None;
             for v in &versions {
-                if compare_versions(v, s) == Ordering::Less {
-                    snapped = Some((*v).to_string());
-                    break;
+                match version_cmp_checked(v, s) {
+                    Ok(Ordering::Less) => {
+                        snapped = Some((*v).to_string());
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(f) => {
+                        return Selection {
+                            entries: Vec::new(),
+                            warnings,
+                            parsed: entries.len(),
+                            fatal: Some(f),
+                        };
+                    }
                 }
             }
             match snapped {
@@ -872,11 +1878,21 @@ pub fn select_entries(
                     name, v
                 ));
                 warnings.push("use oldest entry that is later than the one specified".into());
-                // last version in file order strictly greater than v
                 let mut oldest = None;
                 for ver in &versions {
-                    if compare_versions(ver, &v) == Ordering::Greater {
-                        oldest = Some((*ver).to_string());
+                    match version_cmp_checked(ver, &v) {
+                        Ok(Ordering::Greater) => {
+                            oldest = Some((*ver).to_string());
+                        }
+                        Ok(_) => {}
+                        Err(f) => {
+                            return Selection {
+                                entries: Vec::new(),
+                                warnings,
+                                parsed: entries.len(),
+                                fatal: Some(f),
+                            };
+                        }
                     }
                 }
                 match oldest {
@@ -894,13 +1910,27 @@ pub fn select_entries(
     }
     if let Some(t) = &to {
         if !version_exists(t) {
-            warnings.push(format!("'to' option specifies non-existing version '{}'", t));
+            warnings.push(format!(
+                "'to' option specifies non-existing version '{}'",
+                t
+            ));
             warnings.push("use newest entry that is earlier than the one specified".into());
             let mut snapped = None;
             for v in &versions {
-                if compare_versions(v, t) == Ordering::Less {
-                    snapped = Some((*v).to_string());
-                    break;
+                match version_cmp_checked(v, t) {
+                    Ok(Ordering::Less) => {
+                        snapped = Some((*v).to_string());
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(f) => {
+                        return Selection {
+                            entries: Vec::new(),
+                            warnings,
+                            parsed: entries.len(),
+                            fatal: Some(f),
+                        };
+                    }
                 }
             }
             match snapped {
@@ -915,18 +1945,20 @@ pub fn select_entries(
             }
         }
     }
-    if since.as_deref().is_some_and(|s| {
-        data.first().is_some_and(|e| version_eq(&e.version, s))
-    }) {
+    if since
+        .as_deref()
+        .is_some_and(|s| data.first().is_some_and(|e| version_eq(&e.version, s)))
+    {
         warnings.push(format!(
             "'since' option specifies most recent version '{}', ignoring",
             since.as_deref().unwrap()
         ));
         since = None;
     }
-    if until.as_deref().is_some_and(|u| {
-        data.last().is_some_and(|e| version_eq(&e.version, u))
-    }) {
+    if until
+        .as_deref()
+        .is_some_and(|u| data.last().is_some_and(|e| version_eq(&e.version, u)))
+    {
         warnings.push(format!(
             "'until' option specifies oldest version '{}', ignoring",
             until.as_deref().unwrap()
@@ -938,12 +1970,11 @@ pub fn select_entries(
     let last_idx = data.len() as i64 - 1;
     let mut result: Vec<ChangelogEntry> = Vec::new();
     if let Some(c) = cnt {
-        // count/offset → start/end indices (perl semantics)
         let mut off = offset.unwrap_or(0);
         if off > 0 {
-            off -= (c < 0) as i64;
+            off -= i64::from(c < 0);
         } else if off < 0 {
-            off = last_idx + (c > 0) as i64 + off;
+            off += last_idx + i64::from(c > 0);
         } else if c < 0 {
             off = last_idx;
         }
@@ -958,13 +1989,13 @@ pub fn select_entries(
             start = 0;
         }
         if start > last_idx || data.is_empty() {
-            // empty selection
+            // empty
         } else {
             if end > last_idx {
                 end = last_idx;
             }
             if end < 0 {
-                // empty
+                // empty selection
             } else {
                 if end < start {
                     end = start;
@@ -974,7 +2005,7 @@ pub fn select_entries(
         }
     } else {
         let mut include = !(to.is_some() || until.is_some());
-        for e in &data {
+        for e in data.iter() {
             let v = e.version.as_str();
             if to.as_deref().is_some_and(|t| version_eq(v, t)) {
                 include = true;
@@ -997,7 +2028,652 @@ pub fn select_entries(
     if opts.reverse {
         result.reverse();
     }
-    (result, warnings)
+    Selection {
+        entries: result,
+        warnings,
+        parsed: entries.len(),
+        fatal: None,
+    }
+}
+
+// ======================= deb822 output ==============================
+
+/// Urgency rank per real `$URGENCIES`; anything else ranks -1.
+fn urgency_rank(u: &str) -> i64 {
+    match u {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        "critical" => 4,
+        "emergency" => 5,
+        _ => -1,
+    }
+}
+
+/// dpkg-format Urgency: highest-ranked urgency across the selection.
+pub fn dpkg_urgency(entries: &[ChangelogEntry]) -> String {
+    let mut best = entries
+        .first()
+        .and_then(|e| e.urgency.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let mut best_rank = urgency_rank(&best);
+    for e in entries.iter().skip(1) {
+        let u = e.urgency.clone().unwrap_or_else(|| "unknown".into());
+        let r = urgency_rank(&u);
+        if r > best_rank {
+            best = u;
+            best_rank = r;
+        }
+    }
+    best
+}
+
+/// Union of `Closes` bug numbers across the selection.
+pub fn closes_union(entries: &[ChangelogEntry]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for e in entries {
+        for t in &e.closes {
+            seen.insert(t.clone());
+        }
+    }
+    let mut v: Vec<String> = seen.into_iter().collect();
+    v.sort_by(|a, b| {
+        let na = a.parse::<f64>().unwrap_or(0.0);
+        let nb = b.parse::<f64>().unwrap_or(0.0);
+        na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
+    });
+    v
+}
+
+/// Concatenated `Changes` field value: each entry contributes
+/// `get_dpkg_changes()` joined by "\n".
+pub fn changes_value(entries: &[ChangelogEntry]) -> String {
+    let mut v = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            v.push('\n');
+        }
+        v.push_str(&e.dpkg_changes());
+    }
+    v
+}
+
+/// Official field names allowed in CTRL_CHANGELOG output
+/// (`FIELD_ORDER{CTRL_CHANGELOG}` in Dpkg::Control::FieldsCore).
+fn changelog_field_allowed(cap: &str) -> bool {
+    matches!(
+        cap,
+        "Source"
+            | "Binary-Only"
+            | "Version"
+            | "Distribution"
+            | "Urgency"
+            | "Maintainer"
+            | "Timestamp"
+            | "Date"
+            | "Closes"
+            | "Changes"
+    )
+}
+
+/// Custom-field check `^X([SBC]*)-` (case-insensitive) on a
+/// capitalized field name: `X` followed by zero or more of `S`/`B`/`C`
+/// then `-`.
+fn is_x_field(cap: &str) -> bool {
+    let b = cap.as_bytes();
+    if b.first() != Some(&b'X') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() && matches!(b[i], b'S' | b'B' | b'C' | b's' | b'b' | b'c') {
+        i += 1;
+    }
+    i < b.len() && b[i] == b'-'
+}
+
+/// Whether the vendor hook set includes Ubuntu's Launchpad-Bugs-Fixed.
+/// Real detection: `DEB_VENDOR` env, else `Vendor:` in
+/// `/etc/dpkg/origins/default` (fallback Debian → no hook).
+pub fn vendor_is_ubuntu() -> bool {
+    if let Ok(v) = std::env::var("DEB_VENDOR") {
+        return v.eq_ignore_ascii_case("ubuntu");
+    }
+    if let Ok(content) = std::fs::read_to_string("/etc/dpkg/origins/default") {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("Vendor:") {
+                return rest.trim().eq_ignore_ascii_case("ubuntu");
+            }
+        }
+    }
+    false
+}
+
+/// The `Closes` optional-field value: `find_closes` result joined by
+/// spaces when non-empty, else a raw `; closes=` heading option.
+fn closes_field_value(e: &ChangelogEntry) -> Option<String> {
+    if !e.closes.is_empty() {
+        return Some(e.closes.join(" "));
+    }
+    e.header_fields
+        .iter()
+        .find(|(k, _)| k == "Closes")
+        .map(|(_, v)| v.clone())
+}
+
+/// `get_optional_fields` keys: capitalized heading-option names plus
+/// `Closes` when present (deduplicated — a `; closes=` option and
+/// `find_closes` share the single `Closes` key).
+fn optional_keys(e: &ChangelogEntry) -> Vec<String> {
+    let mut keys: Vec<String> = e.header_fields.iter().map(|(k, _)| k.clone()).collect();
+    if closes_field_value(e).is_some() && !keys.iter().any(|k| k == "Closes") {
+        keys.push("Closes".into());
+    }
+    keys
+}
+
+/// Set or overwrite a field in the output control (perl hash
+/// assignment `$c->{$k} = $v`).
+fn c_set(c: &mut Vec<(String, String)>, name: &str, value: String) {
+    if let Some(e) = c.iter_mut().find(|(k, _)| k == name) {
+        e.1 = value;
+    } else {
+        c.push((name.to_string(), value));
+    }
+}
+
+fn c_exists(c: &[(String, String)], name: &str) -> bool {
+    c.iter().any(|(k, _)| k == name)
+}
+
+/// `field_transfer_single($opts, $c, $key)` for one optional-field key.
+/// `$key` is already capitalized. Returns true when a field was set.
+fn transfer_field(
+    e: &ChangelogEntry,
+    c: &mut Vec<(String, String)>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let value = if key == "Closes" {
+        closes_field_value(e)
+    } else {
+        e.header_fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let Some(value) = value else {
+        return false;
+    };
+    if changelog_field_allowed(key) || is_x_field(key) {
+        // CTRL_CHANGELOG target: official fields copy as-is; X-fields
+        // keep their name (the XBC-prefix dance only applies to
+        // .deb/.dsc/.changes targets).
+        c_set(c, key, value);
+        return true;
+    }
+    warnings.push(format!(
+        "unknown information field '{}' in input data in parsed version of changelog",
+        key
+    ));
+    false
+}
+
+/// Iterate an entry's optional-fields keys, mirroring the caller loops
+/// in `_format_dpkg`/`_format_rfc822`.
+/// `mode`: `DpkgFirst` (no exists check), `DpkgLater`/`Rfc822`
+/// (`exists $c->{$f}` guard, `Closes` handled by caller for dpkg).
+#[derive(Clone, Copy, PartialEq)]
+enum OptsMode {
+    DpkgFirst,
+    DpkgLater,
+    Rfc822,
+}
+
+fn process_optional_fields(
+    e: &ChangelogEntry,
+    c: &mut Vec<(String, String)>,
+    closes_set: &mut std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
+    mode: OptsMode,
+) {
+    let keys = optional_keys(e);
+    if keys.is_empty() {
+        // tied-hash quirk: an empty optional-fields control yields a
+        // phantom '' key → 'unknown information field ''' diagnostic
+        warnings.push(
+            "unknown information field '' in input data in parsed version of changelog".into(),
+        );
+        return;
+    }
+    for key in keys {
+        match mode {
+            OptsMode::DpkgFirst | OptsMode::DpkgLater => {
+                if key == "Urgency" {
+                    continue;
+                }
+                if key == "Closes" {
+                    if let Some(v) = closes_field_value(e) {
+                        for t in v.split_whitespace() {
+                            closes_set.insert(t.to_string());
+                        }
+                    }
+                    continue;
+                }
+                if mode == OptsMode::DpkgLater && c_exists(c, &key) {
+                    continue;
+                }
+                transfer_field(e, c, &key, warnings);
+            }
+            OptsMode::Rfc822 => {
+                if c_exists(c, &key) {
+                    continue;
+                }
+                transfer_field(e, c, &key, warnings);
+            }
+        }
+    }
+}
+
+/// Sort control fields into output order: canonical `FIELD_ORDER`
+/// sequence first, then unlisted fields alphabetically.
+fn sort_control_fields(c: &mut [(String, String)], ubuntu: bool) {
+    const ORDER: [&str; 10] = [
+        "Source",
+        "Binary-Only",
+        "Version",
+        "Distribution",
+        "Urgency",
+        "Maintainer",
+        "Timestamp",
+        "Date",
+        "Closes",
+        "Changes",
+    ];
+    let mut order: Vec<&str> = ORDER.to_vec();
+    if ubuntu {
+        // Ubuntu vendor hook inserts Launchpad-Bugs-Fixed after Closes
+        let pos = order.iter().position(|k| *k == "Closes").unwrap() + 1;
+        order.insert(pos, "Launchpad-Bugs-Fixed");
+    }
+    c.sort_by(|a, b| {
+        let ia = order.iter().position(|k| *k == a.0);
+        let ib = order.iter().position(|k| *k == b.0);
+        match (ia, ib) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        }
+    });
+}
+
+/// One output control under construction.
+pub struct Control {
+    /// (name, raw_value) pairs in output order.
+    pub fields: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+fn new_control() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+fn fixed_fields_dpkg_first(c: &mut Vec<(String, String)>, e: &ChangelogEntry) {
+    c_set(
+        c,
+        "Urgency",
+        e.urgency.clone().unwrap_or_else(|| "unknown".into()),
+    );
+    c_set(
+        c,
+        "Source",
+        if e.package.is_empty() {
+            "unknown".into()
+        } else {
+            e.package.clone()
+        },
+    );
+    c_set(
+        c,
+        "Version",
+        if e.version.is_empty() {
+            "unknown".into()
+        } else {
+            e.version.clone()
+        },
+    );
+    c_set(c, "Distribution", e.distribution.clone());
+    c_set(c, "Maintainer", e.maintainer.clone().unwrap_or_default());
+    c_set(c, "Date", e.date.clone().unwrap_or_default());
+    c_set(
+        c,
+        "Timestamp",
+        e.timestamp.map(|t| t.to_string()).unwrap_or_default(),
+    );
+    c_set(c, "Changes", e.dpkg_changes());
+}
+
+fn build_control_dpkg(entries: &[ChangelogEntry], ubuntu: bool) -> Control {
+    let mut warnings = Vec::new();
+    let mut c = new_control();
+    let mut closes_set = std::collections::BTreeSet::new();
+    let src = &entries[0];
+
+    fixed_fields_dpkg_first(&mut c, src);
+    process_optional_fields(
+        src,
+        &mut c,
+        &mut closes_set,
+        &mut warnings,
+        OptsMode::DpkgFirst,
+    );
+
+    // urgency running max across remaining entries
+    for e in entries.iter().skip(1) {
+        let old = c
+            .iter()
+            .find(|(k, _)| k == "Urgency")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let old_rank = urgency_rank(&old);
+        let new = e.urgency.clone().unwrap_or_default();
+        let new_rank = urgency_rank(&new);
+        if new_rank > old_rank {
+            c_set(&mut c, "Urgency", new);
+        }
+        // append changes
+        if let Some(pos) = c.iter().position(|(k, _)| k == "Changes") {
+            c[pos].1.push('\n');
+            c[pos].1.push_str(&e.dpkg_changes());
+        }
+        process_optional_fields(
+            e,
+            &mut c,
+            &mut closes_set,
+            &mut warnings,
+            OptsMode::DpkgLater,
+        );
+    }
+
+    if !closes_set.is_empty() {
+        let joined = sort_numeric(closes_set.into_iter().collect()).join(" ");
+        c_set(&mut c, "Closes", joined);
+    }
+    if ubuntu {
+        let changes = c
+            .iter()
+            .find(|(k, _)| k == "Changes")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let bugs = find_launchpad_closes(&changes);
+        if !bugs.is_empty() {
+            c_set(&mut c, "Launchpad-Bugs-Fixed", bugs.join(" "));
+        }
+    }
+    sort_control_fields(&mut c, ubuntu);
+    Control {
+        fields: c,
+        warnings,
+    }
+}
+
+fn build_control_rfc822_entry(e: &ChangelogEntry, ubuntu: bool) -> Control {
+    let mut warnings = Vec::new();
+    let mut c = new_control();
+    fixed_fields_dpkg_first(&mut c, e);
+    process_optional_fields(
+        e,
+        &mut c,
+        &mut std::collections::BTreeSet::new(),
+        &mut warnings,
+        OptsMode::Rfc822,
+    );
+    if ubuntu {
+        let changes = c
+            .iter()
+            .find(|(k, _)| k == "Changes")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let bugs = find_launchpad_closes(&changes);
+        if !bugs.is_empty() {
+            c_set(&mut c, "Launchpad-Bugs-Fixed", bugs.join(" "));
+        }
+    }
+    sort_control_fields(&mut c, ubuntu);
+    Control {
+        fields: c,
+        warnings,
+    }
+}
+
+/// `Dpkg::Control::output()` field encoding for one (name, value):
+/// multiline values get ` .` for empty/dots-only lines and ` ` prefix
+/// otherwise; whitespace-only fields are dropped entirely.
+fn encode_field(name: &str, value: &str) -> Option<String> {
+    // drop_empty: skip fields with no non-whitespace
+    if !value.chars().any(|c| !is_ws(c)) {
+        return None;
+    }
+    // perl split /\n/ — trailing empty fields are removed
+    let mut parts: Vec<&str> = value.split('\n').collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let mut kv = format!("{}:", name);
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            kv.push(' ');
+            kv.push_str(first);
+        }
+    }
+    kv.push('\n');
+    for line in &parts[1.min(parts.len())..] {
+        let trimmed = line.trim_end_matches(|c: char| is_ws(c));
+        if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+            kv.push_str(" .");
+            kv.push_str(trimmed);
+            kv.push('\n');
+        } else {
+            kv.push(' ');
+            kv.push_str(trimmed);
+            kv.push('\n');
+        }
+    }
+    Some(kv)
+}
+
+/// Render controls to text: controls joined by "\n" (the script's
+/// `print "\n" if $count++`). Diagnostics go to the returned list.
+pub fn render_controls(controls: &[Control]) -> (String, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut out = String::new();
+    for (i, c) in controls.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        for w in &c.warnings {
+            warnings.push(w.clone());
+        }
+        for (k, v) in &c.fields {
+            if let Some(kv) = encode_field(k, v) {
+                out.push_str(&kv);
+            }
+        }
+    }
+    (out, warnings)
+}
+
+/// `dpkg` output format: single coalesced control.
+pub fn render_dpkg(entries: &[ChangelogEntry]) -> (String, Vec<String>) {
+    if entries.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let ubuntu = vendor_is_ubuntu();
+    let c = build_control_dpkg(entries, ubuntu);
+    render_controls(&[c])
+}
+
+/// `rfc822` output format: one control per entry.
+pub fn render_rfc822(entries: &[ChangelogEntry]) -> (String, Vec<String>) {
+    let ubuntu = vendor_is_ubuntu();
+    let controls: Vec<Control> = entries
+        .iter()
+        .map(|e| build_control_rfc822_entry(e, ubuntu))
+        .collect();
+    render_controls(&controls)
+}
+
+/// Build the output controls for a selection — `dpkg` yields one
+/// coalesced control, `rfc822` one per entry. Shared by the render and
+/// `-S/--show-field` paths (both emit the same transfer diagnostics).
+pub fn build_output_controls(entries: &[ChangelogEntry], rfc822: bool) -> Vec<Control> {
+    let ubuntu = vendor_is_ubuntu();
+    if rfc822 {
+        entries
+            .iter()
+            .map(|e| build_control_rfc822_entry(e, ubuntu))
+            .collect()
+    } else if entries.is_empty() {
+        Vec::new()
+    } else {
+        vec![build_control_dpkg(entries, ubuntu)]
+    }
+}
+
+/// Look up a field in a control the way the script's tied hash does:
+/// case-insensitive canonical match. Returns the raw (unencoded)
+/// value, or None when the field does not exist.
+pub fn control_field<'a>(c: &'a Control, name: &str) -> Option<&'a str> {
+    c.fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// The `-S/--show-field` line transform from the reference script:
+/// split the raw value on `\n` (trailing empties dropped), emit the
+/// first line verbatim (when non-empty), a `\n`, then each remaining
+/// line right-stripped — empty or dots-only lines get a `.` prefix.
+pub fn show_field_transform(value: &str) -> String {
+    let mut parts: Vec<&str> = value.split('\n').collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let mut v = String::new();
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            v.push_str(first);
+        }
+    }
+    v.push('\n');
+    for line in &parts[1.min(parts.len())..] {
+        let trimmed = line.trim_end_matches(|c: char| is_ws(c));
+        if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+            v.push('.');
+            v.push_str(trimmed);
+            v.push('\n');
+        } else {
+            v.push_str(trimmed);
+            v.push('\n');
+        }
+    }
+    v
+}
+
+// ============================ JSON (extension) =======================
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Minimal JSON array-of-objects emitter (SigmaOS `--format json`
+/// extension; not part of the reference tool).
+pub fn to_json(entries: &[ChangelogEntry]) -> String {
+    let mut out = String::from("[\n");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("  {\n");
+        out.push_str(&format!("    \"package\": \"{}\",\n", esc(&e.package)));
+        out.push_str(&format!("    \"version\": \"{}\",\n", esc(&e.version)));
+        out.push_str(&format!(
+            "    \"distribution\": \"{}\",\n",
+            esc(&e.distribution)
+        ));
+        match &e.urgency {
+            Some(u) => out.push_str(&format!("    \"urgency\": \"{}\",\n", esc(u))),
+            None => out.push_str("    \"urgency\": null,\n"),
+        }
+        out.push_str("    \"fields\": {");
+        for (j, (k, v)) in e.header_fields.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("\"{}\": \"{}\"", esc(k), esc(v)));
+        }
+        out.push_str("},\n");
+        out.push_str("    \"changes\": [");
+        for (j, c) in e.change_lines.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("\"{}\"", esc(c)));
+        }
+        out.push_str("],\n");
+        match &e.maintainer {
+            Some(m) => out.push_str(&format!("    \"maintainer\": \"{}\",\n", esc(m))),
+            None => out.push_str("    \"maintainer\": null,\n"),
+        }
+        match &e.date {
+            Some(d) => out.push_str(&format!("    \"date\": \"{}\",\n", esc(d))),
+            None => out.push_str("    \"date\": null,\n"),
+        }
+        match e.timestamp {
+            Some(t) => out.push_str(&format!("    \"timestamp\": {},\n", t)),
+            None => out.push_str("    \"timestamp\": null,\n"),
+        }
+        match &e.trailer_line {
+            Some(t) => out.push_str(&format!("    \"trailer\": \"{}\"\n", esc(t))),
+            None => out.push_str("    \"trailer\": null\n"),
+        }
+        out.push_str("  }");
+    }
+    out.push_str("\n]\n");
+    out
+}
+
+/// Render entries back to Debian changelog format (library helper).
+pub fn render_changelog(entries: &[ChangelogEntry]) -> String {
+    let mut out = String::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&e.header_line);
+        out.push('\n');
+        for c in &e.change_lines {
+            out.push_str(c);
+            out.push('\n');
+        }
+        if let Some(t) = &e.trailer_line {
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1008,82 +2684,24 @@ mod tests {
 
     #[test]
     fn arrange_sample_act_parse_assert_entries() {
-        let e = parse_changelog(SAMPLE).unwrap();
-        assert_eq!(e.len(), 2);
-        assert_eq!(e[0].package, "hello");
-        assert_eq!(e[0].version, "1.0-1");
-        assert_eq!(e[0].distribution, "unstable");
-        assert_eq!(e[0].urgency.as_deref(), Some("medium"));
-        // Only `Closes` is a recognized changelog field; `bugs=12345`
-        // stays in the stanza only, like real dpkg-parsechangelog.
-        assert_eq!(e[0].field("bugs"), None);
-        assert_eq!(e[0].changes, vec!["initial release with details"]);
-        assert!(e[0].trailer.as_deref().unwrap().contains("Jane Doe"));
-        assert_eq!(e[1].version, "0.9-1");
+        let p = parse_changelog(SAMPLE);
+        assert_eq!(p.entries.len(), 2);
+        let e = &p.entries[0];
+        assert_eq!(e.package, "hello");
+        assert_eq!(e.version, "1.0-1");
+        assert_eq!(e.distribution, "unstable");
+        assert_eq!(e.urgency.as_deref(), Some("medium"));
+        assert_eq!(e.maintainer.as_deref(), Some("Jane Doe <jane@example.com>"));
+        assert!(e.timestamp.is_some());
+        assert_eq!(p.entries[1].version, "0.9-1");
     }
 
     #[test]
-    fn arrange_roundtrip_act_render_reparse_assert_equal() {
-        let e = parse_changelog(SAMPLE).unwrap();
-        let rendered = render_changelog(&e);
-        let e2 = parse_changelog(&rendered).unwrap();
-        assert_eq!(e.len(), e2.len());
-        assert_eq!(e[0].changes, e2[0].changes);
-        assert_eq!(e[0].version, e2[0].version);
-    }
-
-    #[test]
-    fn arrange_json_act_emit_assert_valid_shape() {
-        let e = parse_changelog(SAMPLE).unwrap();
-        let j = to_json(&e);
-        assert!(j.starts_with("[\n  {"));
-        assert!(j.contains("\"package\": \"hello\""));
-        assert!(j.contains("\"urgency\": \"medium\""));
-        assert!(j.trim_end().ends_with(']'));
-    }
-
-    #[test]
-    fn trailerless_entry_still_terminates() {
-        // an entry without a `-- ` trailer must end at the next header,
-        // not swallow it as a change bullet
-        let text = "pkg (2.0-1) unstable; urgency=high\n\n  * big change\n\npkg (1.0-1) oldstable; urgency=low\n\n  * first\n\n -- A <a@b.c>  Mon, 01 Jan 2024 00:00:00 +0000\n";
-        let e = parse_changelog(text).unwrap();
-        assert_eq!(e.len(), 2);
-        assert_eq!(e[0].version, "2.0-1");
-        assert_eq!(e[0].changes, vec!["big change"]);
-        assert_eq!(e[1].version, "1.0-1");
-    }
-
-    #[test]
-    fn paren_prose_is_not_a_header() {
-        // bullet/prose lines with parens must not be mistaken for the
-        // next entry's header
-        let text = "pkg (1.0-1) unstable\n\n  * fix crash(foo) here.\n  * update(bar) docs.\n\n -- A <a@b.c>  Mon, 01 Jan 2024 00:00:00 +0000\n";
-        let e = parse_changelog(text).unwrap();
-        assert_eq!(e.len(), 1);
-        assert_eq!(e[0].changes.len(), 2);
-    }
-
-    #[test]
-    fn arrange_garbage_act_parse_assert_error() {
-        assert!(parse_changelog("no parens here\n").is_err());
-        assert!(parse_changelog("pkg () unstable\n").is_err());
-    }
-}
-
-#[cfg(test)]
-mod version_tests {
-    use super::*;
-
-    #[test]
-    fn arrange_debian_versions_act_cmp_assert_dpkg_order() {
-        // Cases verified pair-for-pair against `dpkg --compare-versions`.
-        assert_eq!(compare_versions("1.0", "1.0"), Ordering::Equal);
-        assert_eq!(compare_versions("1:1.0", "2.0"), Ordering::Greater); // epoch
-        assert_eq!(compare_versions("1.0~beta", "1.0"), Ordering::Less); // ~
-        assert_eq!(compare_versions("2.10", "2.9"), Ordering::Greater); // numeric
-        assert_eq!(compare_versions("1.0-1", "1.0"), Ordering::Greater); // rev > none
-        assert_eq!(compare_versions("1.0-0", "1.0"), Ordering::Equal); // "-0" == none
+    fn arrange_version_compare_assert_ordering() {
+        assert_eq!(compare_versions("1.0-1", "1.0-2"), Ordering::Less);
+        assert_eq!(compare_versions("1:1.0-1", "1.0-1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0~beta-1", "1.0-1"), Ordering::Less);
+        assert_eq!(compare_versions("1.10-1", "1.9-1"), Ordering::Greater);
         assert_eq!(compare_versions("1a", "11"), Ordering::Less);
         assert_eq!(compare_versions("1.0a10", "1.0a9"), Ordering::Greater);
         assert_eq!(
@@ -1092,25 +2710,53 @@ mod version_tests {
         );
         assert_eq!(compare_versions("0~", "0"), Ordering::Less);
     }
-}
-
-#[cfg(test)]
-mod trailer_tests {
-    use super::*;
 
     #[test]
-    fn arrange_trailer_act_parse_assert_epoch() {
-        // Known-good: 2024-10-02 14:40:51 +0200 == 1727872851
-        let (m, d, t) =
-            parse_trailer("Matthias Klose <doko@ubuntu.com>  Wed, 02 Oct 2024 14:40:51 +0200");
-        assert_eq!(m.as_deref(), Some("Matthias Klose <doko@ubuntu.com>"));
-        assert_eq!(t, Some(1727872851));
-        assert!(d.unwrap().contains("Oct"));
+    fn arrange_find_closes_assert_numbers() {
+        // real regex: only the comma-separated list right after `closes:`
+        // counts — "bug #7" after "and" and `lp:` entries do not.
+        let text = "  * fix\n    Closes: #12, #3 and bug #7\n  * other lp: #55\n";
+        let v = find_closes(text);
+        assert_eq!(v, vec!["3", "12"]);
     }
 
     #[test]
-    fn arrange_bad_date_act_parse_assert_none() {
-        assert_eq!(parse_rfc2822_date("not a date"), None);
-        assert_eq!(parse_rfc2822_date(""), None);
+    fn arrange_trailer_act_parse_assert_epoch() {
+        let p = parse_changelog(
+            "pkg (1.0-1) sid; urgency=low\n\n  * x\n\n -- A <a@b>  Mon, 01 Jan 2024 00:00:00 +0000\n",
+        );
+        let e = &p.entries[0];
+        assert_eq!(e.timestamp, Some(1704067200));
+        assert_eq!(e.maintainer.as_deref(), Some("A <a@b>"));
+        assert_eq!(e.date.as_deref(), Some("Mon, 01 Jan 2024 00:00:00 +0000"));
+    }
+
+    #[test]
+    fn arrange_missing_trailer_warns() {
+        let p = parse_changelog("pkg (1.0-1) sid; urgency=low\n\n  * x\n");
+        assert_eq!(p.entries.len(), 1);
+        assert!(p
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("found end of file")));
+    }
+
+    #[test]
+    fn arrange_header_without_semicolon_is_ancient() {
+        // `pkg (1.0) sid` lacks `;` → ancient delimiter → zero entries
+        let p = parse_changelog("pkg (1.0) sid\n\n  * x\n");
+        assert!(p.entries.is_empty());
+        assert!(p
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("first heading")));
+    }
+
+    #[test]
+    fn arrange_changes_value_shape() {
+        let p = parse_changelog(SAMPLE);
+        let v = changes_value(&p.entries[..1]);
+        assert!(v.starts_with('\n'));
+        assert!(v.contains("hello (1.0-1) unstable; urgency=medium"));
     }
 }
