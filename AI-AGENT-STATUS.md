@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-parsechangelog
 - **Description:** dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)
-- **Implementation:** Rust crate — 2 source file(s), ~1054 LOC
+- **Implementation:** Rust crate — 2 source file(s), ~2411 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** parsechangelog: fix verrevcmp to canonical dpkg algorithm (2026-12-09)
-- **Working tree:** 2 uncommitted change(s)
+- **Last commit:** docs: regenerate AI-AGENT-STATUS.md (2026-12-09)
+- **Working tree:** 3 uncommitted change(s)
 
 ## Connection status
 
