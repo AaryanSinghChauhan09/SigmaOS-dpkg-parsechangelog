@@ -138,30 +138,36 @@ fn version_filtered(entries: &[ChangelogEntry], o: &Opts) -> Vec<ChangelogEntry>
 }
 
 /// Apply --count/--offset on file order (newest first), then --reverse.
+///
+/// Matches real dpkg-parsechangelog selection quirks (verified against
+/// 1.22.x): `--all`, a bare `--offset` without `--count`, or any
+/// version-range filter without `--count` all select the full filtered
+/// set; `-c N` (N>0) takes entries[offset..offset+N); `-c -N` takes the
+/// last N entries with offset shifting the window backwards;
+/// `-c 0` behaves like the default single entry.
 fn select(entries: Vec<ChangelogEntry>, o: &Opts) -> Vec<ChangelogEntry> {
     let filtered = version_filtered(&entries, o);
-    let mut sel = if o.all {
+    let has_range = !(o.since.is_empty() && o.until.is_empty() && o.from.is_empty() && o.to.is_empty());
+    let mut sel = if o.all || (o.count.is_none() && (o.offset.is_some() || has_range)) {
         filtered
     } else {
         let n = o.count.unwrap_or(1);
-        if n >= 0 {
-            filtered.into_iter().take(n as usize).collect()
-        } else {
-            // negative count: last |n| entries of the file order
+        let off = o.offset.unwrap_or(0);
+        if n > 0 {
+            let start = if off < 0 {
+                filtered.len().saturating_sub((-off) as usize)
+            } else {
+                (off as usize).min(filtered.len())
+            };
+            filtered.into_iter().skip(start).take(n as usize).collect()
+        } else if n < 0 {
             let keep = (-n) as usize;
-            let skip = filtered.len().saturating_sub(keep);
-            filtered.into_iter().skip(skip).collect()
+            let start = (filtered.len() as i64 - keep as i64 - off as i64).clamp(0, filtered.len() as i64) as usize;
+            filtered.into_iter().skip(start).take(keep).collect()
+        } else {
+            filtered.into_iter().take(1).collect()
         }
     };
-    if let Some(off) = o.offset {
-        if off >= 0 {
-            sel = sel.into_iter().skip(off as usize).collect();
-        } else {
-            let keep_from_tail = (-off) as usize;
-            let drop = sel.len().saturating_sub(keep_from_tail);
-            sel = sel.into_iter().skip(drop).collect();
-        }
-    }
     if o.reverse {
         sel.reverse();
     }
@@ -197,7 +203,17 @@ fn main() -> ExitCode {
         }
     };
 
-    let sel = select(entries, &o);
+    let mut sel = select(entries, &o);
+
+    // Real quirk: with --reverse the dpkg-format header block takes
+    // Urgency from the newest entry while every other field comes from
+    // the first entry in output (oldest) order.
+    if o.reverse && o.format == "dpkg" && sel.len() > 1 {
+        let urg = sel.last().and_then(|e| e.urgency.clone());
+        if let Some(first) = sel.first_mut() {
+            first.urgency = urg;
+        }
+    }
 
     if let Some(field) = &o.show_field {
         if let Some(v) = show_field(&sel, field) {

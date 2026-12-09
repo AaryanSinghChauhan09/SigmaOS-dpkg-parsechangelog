@@ -38,6 +38,10 @@ pub struct ChangelogEntry {
     pub date: Option<String>,
     /// Unix timestamp computed from the trailer date.
     pub timestamp: Option<i64>,
+    /// Set when the entry ended without a `-- ` trailer: the 1-based
+    /// line number where the next heading starts, or the last line
+    /// number at EOF. Real dpkg-parsechangelog warns about this.
+    pub missing_trailer: Option<(usize, Option<String>)>,
 }
 
 impl ChangelogEntry {
@@ -140,6 +144,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
             maintainer: None,
             date: None,
             timestamp: None,
+            missing_trailer: None,
         };
 
         // Body: header fields (indented, before first blank/`*`/`--`),
@@ -149,6 +154,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
         let mut current_bullet: Option<String> = None;
         let mut trailer_lines: Vec<String> = Vec::new();
         let mut in_trailer = false;
+        let mut next_heading: Option<(usize, String)> = None;
 
         while i < lines.len() {
             let raw = lines[i];
@@ -190,6 +196,7 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
             // which would otherwise swallow the header as a change.
             if !raw.starts_with(' ') && !raw.starts_with('\t') && parse_header(trimmed).is_ok() {
                 i -= 1;
+                next_heading = Some((i + 1, trimmed.to_string()));
                 break;
             }
 
@@ -243,6 +250,12 @@ pub fn parse_changelog(text: &str) -> Result<Vec<ChangelogEntry>, ParseError> {
                 }
             }
             // Unrecognized indented line — skip.
+        }
+        if trailer_lines.is_empty() {
+            entry.missing_trailer = Some(match &next_heading {
+                Some((line, text)) => (*line, Some(text.clone())),
+                None => (lines.len(), None),
+            });
         }
         while entry.stanza.last().is_some_and(|l| l.trim().is_empty()) {
             entry.stanza.pop();
@@ -554,23 +567,43 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
 // ---------- deb822 output ----------
 
 /// The `Changes:` field value for a selection of entries, matching real
-/// dpkg-parsechangelog: leading newline, each stanza's lines verbatim
-/// with blank lines encoded as `.`, entries separated by a `.` line.
+/// dpkg-parsechangelog: leading newline; each entry contributes its
+/// header line, an inserted `.` separator line, then the body lines
+/// verbatim (outer blank lines stripped, interior blanks encoded as
+/// `.`); entries are joined by a `.` line.
 pub fn changes_value(entries: &[ChangelogEntry]) -> String {
+    fn encode_entry(e: &ChangelogEntry) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(header) = e.stanza.first() {
+            lines.push(header.clone());
+        }
+        lines.push(".".to_string());
+        let body = &e.stanza[1.min(e.stanza.len())..];
+        let start = body.iter().position(|l| !l.trim().is_empty()).unwrap_or(body.len());
+        let end = body
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map(|p| p + 1)
+            .unwrap_or(start);
+        for line in &body[start..end] {
+            if line.trim().is_empty() {
+                lines.push(".".to_string());
+            } else {
+                lines.push(line.clone());
+            }
+        }
+        lines
+    }
     let mut v = String::from("\n");
     for (i, e) in entries.iter().enumerate() {
         if i > 0 {
             v.push_str("\n.\n");
         }
-        for (j, line) in e.stanza.iter().enumerate() {
+        for (j, line) in encode_entry(e).iter().enumerate() {
             if j > 0 {
                 v.push('\n');
             }
-            if line.trim().is_empty() {
-                v.push('.');
-            } else {
-                v.push_str(line);
-            }
+            v.push_str(line);
         }
     }
     v
@@ -672,6 +705,299 @@ pub fn show_field(entries: &[ChangelogEntry], name: &str) -> Option<String> {
             .and_then(|e| e.field(name))
             .map(str::to_string),
     }
+}
+
+// ---------- range selection (Dpkg::Changelog::_data_range port) ----------
+
+/// Range options mirroring real dpkg-parsechangelog's `--since/--until/
+/// --from/--to/--count/--offset/--all/--reverse`.
+#[derive(Debug, Clone, Default)]
+pub struct RangeOptions {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub count: Option<i64>,
+    pub offset: Option<i64>,
+    pub all: bool,
+    pub reverse: bool,
+}
+
+fn version_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// Whether the range selects everything (real `_is_full_range`).
+fn is_full_range(o: &RangeOptions, count: Option<i64>) -> bool {
+    if o.all {
+        return true;
+    }
+    !(o.since.is_some()
+        || o.until.is_some()
+        || o.from.is_some()
+        || o.to.is_some()
+        || count.is_some()
+        || o.offset.is_some())
+}
+
+/// Simulate the parser's `abort_early`: real dpkg-parsechangelog stops
+/// reading the changelog once enough entries are guaranteed, which
+/// affects both the entry set and the version list used for snapping.
+/// Returns the number of leading entries that would have been parsed.
+fn abort_keep(entries: &[ChangelogEntry], o: &RangeOptions, count: Option<i64>) -> usize {
+    if is_full_range(o, count) {
+        return entries.len();
+    }
+    let off = o.offset.unwrap_or(0);
+    let cnt = count.unwrap_or(0);
+    if off < 0 || cnt < 0 {
+        return entries.len();
+    }
+    if count.is_some() {
+        // abort once parsed count exceeds the computed end index
+        let keep = off.max(0) as usize + (cnt.max(1)) as usize;
+        return keep.min(entries.len());
+    }
+    if o.since.is_some() || o.from.is_some() {
+        for (i, e) in entries.iter().enumerate() {
+            if o.since.as_deref().is_some_and(|s| version_eq(&e.version, s))
+                || o.from.as_deref().is_some_and(|f| version_eq(&e.version, f))
+            {
+                return i + 1;
+            }
+        }
+    }
+    entries.len()
+}
+
+/// Select entries per real `_sanitize_range` + `_data_range`.
+/// Returns (selected entries in output order, warning messages).
+pub fn select_entries(
+    entries: &[ChangelogEntry],
+    opts: &RangeOptions,
+) -> (Vec<ChangelogEntry>, Vec<String>) {
+    let mut warnings = Vec::new();
+    // changelog_parse: count defaults to 1 only when no range option
+    // (including --reverse/--all) was given at all.
+    let any_opt = opts.since.is_some()
+        || opts.until.is_some()
+        || opts.from.is_some()
+        || opts.to.is_some()
+        || opts.count.is_some()
+        || opts.offset.is_some()
+        || opts.reverse
+        || opts.all;
+    let count = if any_opt { opts.count } else { Some(1) };
+
+    if is_full_range(opts, count) {
+        let mut res: Vec<ChangelogEntry> = entries.to_vec();
+        if opts.reverse {
+            res.reverse();
+        }
+        return (res, warnings);
+    }
+
+    // Parser aborts early; sanitize operates on the truncated data.
+    let keep = abort_keep(entries, opts, count);
+    let data: Vec<ChangelogEntry> = entries[..keep].to_vec();
+
+    // ---- _sanitize_range ----
+    let mut since = opts.since.clone();
+    let mut until = opts.until.clone();
+    let mut from = opts.from.clone();
+    let mut to = opts.to.clone();
+    let mut offset = opts.offset;
+    let cnt = count;
+
+    // Real order: bare offset is dropped first, then count/offset
+    // suppresses all version-range options.
+    if offset.is_some() && cnt.is_none() {
+        warnings.push("'offset' without 'count' has no effect".into());
+        offset = None;
+    }
+    if (cnt.is_some() || offset.is_some())
+        && (from.is_some() || since.is_some() || to.is_some() || until.is_some())
+    {
+        warnings.push(
+            "you can't combine 'count' or 'offset' with any other range option".into(),
+        );
+        from = None;
+        since = None;
+        to = None;
+        until = None;
+    }
+    if from.is_some() && since.is_some() {
+        warnings.push("you can only specify one of 'from' and 'since', using 'since'".into());
+        from = None;
+    }
+    if to.is_some() && until.is_some() {
+        warnings.push("you can only specify one of 'to' and 'until', using 'until'".into());
+        to = None;
+    }
+
+    // Version list in file order (newest first).
+    let versions: Vec<&str> = data.iter().map(|e| e.version.as_str()).collect();
+    let version_exists = |v: &str| versions.iter().any(|x| *x == v);
+
+    if let Some(s) = &since {
+        if !version_exists(s) {
+            warnings.push(format!(
+                "'since' option specifies non-existing version '{}'",
+                s
+            ));
+            warnings.push("use newest entry that is earlier than the one specified".into());
+            // first version in file order strictly earlier than s
+            let mut snapped = None;
+            for v in &versions {
+                if compare_versions(v, s) == Ordering::Less {
+                    snapped = Some((*v).to_string());
+                    break;
+                }
+            }
+            match snapped {
+                Some(v) => since = Some(v),
+                None => {
+                    warnings.push("none found, starting from the oldest entry".into());
+                    since = None;
+                    from = versions.last().map(|s| (*s).to_string());
+                }
+            }
+        }
+    }
+    for (name, slot) in [("from", &mut from), ("until", &mut until)] {
+        if let Some(v) = slot.clone() {
+            if !version_exists(&v) {
+                warnings.push(format!(
+                    "'{}' option specifies non-existing version '{}'",
+                    name, v
+                ));
+                warnings.push("use oldest entry that is later than the one specified".into());
+                // last version in file order strictly greater than v
+                let mut oldest = None;
+                for ver in &versions {
+                    if compare_versions(ver, &v) == Ordering::Greater {
+                        oldest = Some((*ver).to_string());
+                    }
+                }
+                match oldest {
+                    Some(o) => *slot = Some(o),
+                    None => {
+                        warnings.push(format!(
+                            "no such entry found, ignoring '{}' parameter '{}'",
+                            name, v
+                        ));
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = &to {
+        if !version_exists(t) {
+            warnings.push(format!("'to' option specifies non-existing version '{}'", t));
+            warnings.push("use newest entry that is earlier than the one specified".into());
+            let mut snapped = None;
+            for v in &versions {
+                if compare_versions(v, t) == Ordering::Less {
+                    snapped = Some((*v).to_string());
+                    break;
+                }
+            }
+            match snapped {
+                Some(v) => to = Some(v),
+                None => {
+                    warnings.push(format!(
+                        "no such entry found, ignoring 'to' parameter '{}'",
+                        t
+                    ));
+                    to = None;
+                }
+            }
+        }
+    }
+    if since.as_deref().is_some_and(|s| {
+        data.first().is_some_and(|e| version_eq(&e.version, s))
+    }) {
+        warnings.push(format!(
+            "'since' option specifies most recent version '{}', ignoring",
+            since.as_deref().unwrap()
+        ));
+        since = None;
+    }
+    if until.as_deref().is_some_and(|u| {
+        data.last().is_some_and(|e| version_eq(&e.version, u))
+    }) {
+        warnings.push(format!(
+            "'until' option specifies oldest version '{}', ignoring",
+            until.as_deref().unwrap()
+        ));
+        until = None;
+    }
+
+    // ---- _data_range ----
+    let last_idx = data.len() as i64 - 1;
+    let mut result: Vec<ChangelogEntry> = Vec::new();
+    if let Some(c) = cnt {
+        // count/offset → start/end indices (perl semantics)
+        let mut off = offset.unwrap_or(0);
+        if off > 0 {
+            off -= (c < 0) as i64;
+        } else if off < 0 {
+            off = last_idx + (c > 0) as i64 + off;
+        } else if c < 0 {
+            off = last_idx;
+        }
+        let mut start = off;
+        let mut end = off;
+        if c < 0 {
+            start += c + 1;
+        } else if c > 0 {
+            end += c - 1;
+        }
+        if start < 0 {
+            start = 0;
+        }
+        if start > last_idx || data.is_empty() {
+            // empty selection
+        } else {
+            if end > last_idx {
+                end = last_idx;
+            }
+            if end < 0 {
+                // empty
+            } else {
+                if end < start {
+                    end = start;
+                }
+                result = data[start as usize..=end as usize].to_vec();
+            }
+        }
+    } else {
+        let mut include = !(to.is_some() || until.is_some());
+        for e in &data {
+            let v = e.version.as_str();
+            if to.as_deref().is_some_and(|t| version_eq(v, t)) {
+                include = true;
+            }
+            if since.as_deref().is_some_and(|s| version_eq(v, s)) {
+                break;
+            }
+            if include {
+                result.push(e.clone());
+            }
+            if until.as_deref().is_some_and(|u| version_eq(v, u)) {
+                include = true;
+            }
+            if from.as_deref().is_some_and(|f| version_eq(v, f)) {
+                break;
+            }
+        }
+    }
+
+    if opts.reverse {
+        result.reverse();
+    }
+    (result, warnings)
 }
 
 #[cfg(test)]
