@@ -1,0 +1,16 @@
+[component]
+name = "SigmaOS-dpkg-parsechangelog"
+tier = 2
+stability = "beta"
+language = "rust"
+description = "dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)"
+upstream = []
+
+[contract]
+provides = ["dpkg-parsechangelog", "sigmaos-dpkg-parsechangelog"]
+depends_on = []
+
+[maturity]
+status = "Implemented"
+test_evidence = "cargo test"
+next_milestone = "--since/--until ranges, --distribution filter, --file output"
