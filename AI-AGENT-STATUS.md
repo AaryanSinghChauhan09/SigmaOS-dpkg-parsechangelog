@@ -11,8 +11,8 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 2 source file(s), ~561 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** dpkg-parsechangelog-compatible Debian changelog parser (51 seconds ago)
-- **Working tree:** clean
+- **Last commit:** docs: add AI-AGENT-STATUS.md (generated component status + agent rules) (12 seconds ago)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
