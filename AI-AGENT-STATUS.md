@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-parsechangelog
 - **Description:** dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)
-- **Implementation:** Rust crate — 2 source file(s), ~2411 LOC
+- **Implementation:** Rust crate — 2 source file(s), ~2601 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 0
-- **Last commit:** docs: regenerate AI-AGENT-STATUS.md (2026-12-09)
-- **Working tree:** 3 uncommitted change(s)
+- **Last commit:** docs: refresh AI-AGENT-STATUS.md (generated status, connections, agent rules) (2026-12-09)
+- **Working tree:** 2 uncommitted change(s)
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelog.git
-- **Unpushed commits:** 0
+- **Unpushed commits:** 1
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** dpkg-parsechangelog, sigmaos-dpkg-parsechangelog
