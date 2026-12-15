@@ -10,7 +10,8 @@
 //! read, else the errno left behind — 25 for ENOTTY, 2 for ENOENT).
 
 use sigmaos_dpkg_parsechangelog::{
-    build_output_controls, control_field, parse_changelog_range, show_field_transform, RangeOptions,
+    build_output_controls, control_field, parse_changelog_range_io, select_entries_io,
+    show_field_transform, RangeOptions, IO_FILE, IO_PIPE, IO_STDIN,
 };
 use std::io::Read;
 use std::path::Path;
@@ -115,8 +116,8 @@ struct Opts {
     changelogformat: Option<String>,
     format: Option<String>,
     show_field: Option<String>,
-    count: Option<i64>,
-    offset: Option<i64>,
+    count: Option<String>,
+    offset: Option<String>,
     since: Option<String>,
     until: Option<String>,
     from: Option<String>,
@@ -220,9 +221,9 @@ fn parse_args(ex: &mut Exit, prog: &str, args: &[String]) -> Opts {
                 }
             }
             "-S" | "--show-field" => o.show_field = next(&mut i),
-            "-c" | "--count" | "-n" => o.count = next(&mut i).map(|s| perl_numify(&s)),
+            "-c" | "--count" | "-n" => o.count = next(&mut i),
             "-f" | "--from" => o.from = next(&mut i),
-            "-o" | "--offset" => o.offset = next(&mut i).map(|s| perl_numify(&s)),
+            "-o" | "--offset" => o.offset = next(&mut i),
             "-s" | "--since" | "-v" => o.since = next(&mut i),
             "-t" | "--to" => o.to = next(&mut i),
             "-u" | "--until" => o.until = next(&mut i),
@@ -493,7 +494,9 @@ fn main() {
     if let Some(c) = name.get_mut(0..1) {
         c.make_ascii_uppercase();
     }
-    if name != "Debian" && name != "Rfc822" {
+    // Only Dpkg::Changelog::Debian ships with dpkg; every other
+    // `require` fails with the @INC error.
+    if name != "Debian" {
         ex.die(
             &prog,
             &format!(
@@ -510,8 +513,10 @@ fn main() {
         until: o.until.clone(),
         from: o.from.clone(),
         to: o.to.clone(),
-        count: o.count,
-        offset: o.offset,
+        count: o.count.as_deref().map(perl_numify),
+        offset: o.offset.as_deref().map(perl_numify),
+        count_raw: o.count.clone(),
+        offset_raw: o.offset.clone(),
         all: o.all,
         reverse: o.reverse,
     };
@@ -529,11 +534,22 @@ fn main() {
     };
 
     let text = load_input(&mut ex, &prog, &file, compression);
-    let parsed = parse_changelog_range(&text, &range);
+    let io = if file == "-" {
+        IO_STDIN
+    } else if compression && compression_for(&file).is_some() {
+        IO_PIPE
+    } else {
+        IO_FILE
+    };
+    let parsed = parse_changelog_range_io(&text, &range, io);
 
     // parse_error warnings, in order; in-loop warnings are each
     // followed by another readline which resets $! to 0.
+    let mut raws = parsed.raw_warnings.iter().peekable();
     for (i, w) in parsed.warnings.iter().enumerate() {
+        while raws.peek().is_some_and(|r| r.0 <= i) {
+            eprintln!("{}", raws.next().unwrap().1);
+        }
         let mut msg = format!("{:>20}(l{}): {}", label, w.line, w.message);
         if let Some(t) = &w.line_text {
             if !t.is_empty() {
@@ -544,6 +560,9 @@ fn main() {
         if i < parsed.pre_eof_warnings {
             ex.read_op();
         }
+    }
+    for r in raws {
+        eprintln!("{}", r.1);
     }
 
     if parsed.entries.is_empty() {
@@ -560,12 +579,15 @@ fn main() {
         _ => ex.die(&prog, &format!("unknown output format {}", format)),
     };
 
-    let sel = sigmaos_dpkg_parsechangelog::select_entries(&parsed.entries, &range);
+    let sel = select_entries_io(&parsed.entries, &range, parsed.io);
     for w in &sel.warnings {
         ex.warn(&prog, w);
     }
     if let Some(f) = &sel.fatal {
         ex.die(&prog, f);
+    }
+    for w in &sel.raw_warnings {
+        eprintln!("{}", w);
     }
 
     let controls = build_output_controls(&sel.entries, rfc822_out);

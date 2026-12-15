@@ -727,6 +727,14 @@ pub struct ParsedChangelog {
     /// status model: a `die` exits 255 iff a report call was followed
     /// by another `readline` (which resets `$!` to 0).
     pub pre_eof_warnings: usize,
+    /// Raw perl `warn` diagnostics (e.g. "Argument ... isn't numeric")
+    /// emitted while parsing. Each entry is `(position, text)` where
+    /// position is the number of `warnings` entries already recorded —
+    /// the diagnostic is printed after that many parse warnings and
+    /// before the next one, preserving chronological order.
+    pub raw_warnings: Vec<(usize, String)>,
+    /// Filehandle identity + `$.` for post-parse diagnostics.
+    pub io: IoCtx,
 }
 
 struct EntryBuilder {
@@ -1402,6 +1410,12 @@ pub struct RangeOptions {
     pub to: Option<String>,
     pub count: Option<i64>,
     pub offset: Option<i64>,
+    /// Raw `-c/-n/--count` argument string. The reference keeps the
+    /// string in the range hash and numifies it lazily, emitting perl
+    /// "isn't numeric" warnings at first use; `None` = option absent.
+    pub count_raw: Option<String>,
+    /// Raw `-o/--offset` argument string (same lazy-numify model).
+    pub offset_raw: Option<String>,
     pub all: bool,
     pub reverse: bool,
 }
@@ -1441,13 +1455,213 @@ fn is_full_range(o: &RangeOptions, count: Option<i64>) -> bool {
         || o.offset.is_some())
 }
 
-/// `abort_early` — exact port. `data_count` = entries pushed so far,
-/// `pushed_versions` their versions (raw strings; "" acts as undef).
-fn abort_trigger(
+/// perl `grok_number` subset used by numeric comparisons: returns
+/// `(value, clean)` where `clean` is false when the string is not
+/// entirely a number (perl-`\s` padding allowed). `value` is the
+/// parsed prefix — 0.0 when there is no numeric part.
+fn perl_grok(s: &str) -> (f64, bool) {
+    let b = s.as_bytes();
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let mut i = 0usize;
+    while i < b.len() && ws(b[i]) {
+        i += 1;
+    }
+    let num_start = i;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    // inf/infinity/nan (case-insensitive)
+    let rest = &s[i..];
+    let lower = rest.to_ascii_lowercase();
+    for (word, val) in [
+        ("infinity", f64::INFINITY),
+        ("inf", f64::INFINITY),
+        ("nan", f64::NAN),
+    ] {
+        if lower.starts_with(word) {
+            let end = i + word.len();
+            let mut j = end;
+            while j < b.len() && ws(b[j]) {
+                j += 1;
+            }
+            return (val, j == b.len());
+        }
+    }
+    let mut any = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        any = true;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            any = true;
+        }
+    }
+    if any && i < b.len() && (b[i] | 32) == b'e' {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let ds = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > ds {
+            i = j;
+        }
+    }
+    let num_end = i;
+    while i < b.len() && ws(b[i]) {
+        i += 1;
+    }
+    let clean = any && i == b.len();
+    let val = if any {
+        s[num_start..num_end].parse::<f64>().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    (val, clean)
+}
+
+/// `Argument "..." isn't numeric in numeric OP (SYM) at
+/// .../Dpkg/Changelog.pm line N[, <HANDLE> line M].`
+fn num_warn(raw: &str, op: &str, sym: char, line: u32, handle: Option<(&str, usize)>) -> String {
+    let mut s = format!(
+        "Argument \"{}\" isn't numeric in numeric {} ({}) at /usr/share/perl5/Dpkg/Changelog.pm line {}",
+        raw, op, sym, line
+    );
+    match handle {
+        Some((h, n)) => s.push_str(&format!(", {} line {}.", h, n)),
+        None => s.push('.'),
+    }
+    s
+}
+
+/// Filehandle identity for perl `<$fh>`/`<STDIN>` diagnostics.
+///
+/// The reference reads through `Dpkg::Interface::Storable::load`:
+/// `-` gives `*STDIN` (never closed → the handle stays visible to
+/// post-parse warnings), a compressor extension gives a
+/// `Dpkg::Compression::FileHandle` whose decompressor pipe glob is
+/// named `output_pipe`, and anything else is a plain `open` whose glob
+/// is named `filehandle` (closed after parse → post-parse warnings
+/// carry no handle).
+#[derive(Debug, Clone, Copy)]
+pub struct IoCtx {
+    /// `<...>` token used by warnings emitted while parsing.
+    pub parse_handle: &'static str,
+    /// `<...>` token for warnings emitted after parsing
+    /// (`None` = the handle was closed, clearing perl's last-in-gv).
+    pub post_handle: Option<&'static str>,
+    /// `$.` — the last line number read (for `<fh> line N` suffixes).
+    pub last_line: usize,
+}
+
+/// Plain file input (`<$filehandle>` during parse only).
+pub const IO_FILE: IoCtx = IoCtx {
+    parse_handle: "<$filehandle>",
+    post_handle: None,
+    last_line: 0,
+};
+/// `-` stdin input (`<STDIN>` during and after parse).
+pub const IO_STDIN: IoCtx = IoCtx {
+    parse_handle: "<STDIN>",
+    post_handle: Some("<STDIN>"),
+    last_line: 0,
+};
+/// Compressed input via `Dpkg::Compression::FileHandle`
+/// (`<$output_pipe>` during parse only).
+pub const IO_PIPE: IoCtx = IoCtx {
+    parse_handle: "<$output_pipe>",
+    post_handle: None,
+    last_line: 0,
+};
+
+/// A perl scalar's lazy numeric state: the raw string (or an
+/// already-numeric value for `// 0` / injected defaults), the cached
+/// numified value, and whether the "isn't numeric" warning fired.
+/// Each `NumSv` models one fresh `my $x = $range->{...}` copy — perl
+/// warns once per copy at the first numeric use.
+struct NumSv {
+    raw: Option<String>,
+    val: Option<f64>,
+}
+
+impl NumSv {
+    /// `$x // 0` with $x undef → clean numeric 0.
+    fn undef_zero() -> Self {
+        Self {
+            raw: None,
+            val: Some(0.0),
+        }
+    }
+    /// An already-numeric value (injected `count => 1`).
+    fn clean(v: f64) -> Self {
+        Self {
+            raw: None,
+            val: Some(v),
+        }
+    }
+    /// A string scalar from the range hash.
+    fn strv(s: &str) -> Self {
+        Self {
+            raw: Some(s.to_string()),
+            val: None,
+        }
+    }
+    /// `my $x = $r->{opt} // 0` — undef becomes clean 0.
+    fn from_opt(raw: Option<&str>) -> Self {
+        match raw {
+            Some(s) => Self::strv(s),
+            None => Self::undef_zero(),
+        }
+    }
+    /// First (or cached) numeric use; emits the perl warning on the
+    /// first grok of an unclean string.
+    fn get(
+        &mut self,
+        sink: &mut Vec<String>,
+        op: &str,
+        sym: char,
+        line: u32,
+        handle: Option<(&str, usize)>,
+    ) -> f64 {
+        if self.val.is_none() {
+            let (v, clean) = perl_grok(self.raw.as_deref().unwrap_or(""));
+            self.val = Some(v);
+            if !clean {
+                sink.push(num_warn(
+                    self.raw.as_deref().unwrap_or(""),
+                    op,
+                    sym,
+                    line,
+                    handle,
+                ));
+            }
+        }
+        self.val.unwrap()
+    }
+}
+
+/// `abort_early` — exact port including the lazy numification warnings
+/// (`Argument "..." isn't numeric ... line 434, <$filehandle> line N.`)
+/// emitted once per call while a new heading is being read.
+/// `count` is the effective count (injected 1 when no range option was
+/// given); `count_raw`/`offset_raw` carry the user's original strings.
+/// `warn_pos` is the number of parse warnings recorded so far — raw
+/// diagnostics are stored as `(warn_pos, text)` for ordered output.
+#[allow(clippy::too_many_arguments)]
+fn abort_early(
     o: &RangeOptions,
     count: Option<i64>,
     data_count: usize,
     pushed_versions: &[String],
+    lineno: usize,
+    io: IoCtx,
+    raw: &mut Vec<(usize, String)>,
+    warn_pos: usize,
 ) -> bool {
     // _is_full_range: all, or none of since/until/from/to/count/offset
     // was specified (reverse does not count).
@@ -1461,23 +1675,44 @@ fn abort_trigger(
     if full {
         return false;
     }
-    let off = o.offset.unwrap_or(0);
-    let cnt = count.unwrap_or(0);
-    if off < 0 || cnt < 0 {
+    // `my $offset = $r->{offset} // 0; my $count = $r->{count} // 0;`
+    let mut off = NumSv::from_opt(o.offset_raw.as_deref());
+    let mut cnt = match &o.count_raw {
+        Some(s) => NumSv::strv(s),
+        None => match count {
+            Some(c) => NumSv::clean(c as f64),
+            None => NumSv::undef_zero(),
+        },
+    };
+    // line 434: `return if $offset < 0 or $count < 0;` — a bare
+    // `return` yields undef (falsy): negative ranges never abort.
+    // `or` short-circuits: $count is only numified when $offset >= 0.
+    let mut tmp: Vec<String> = Vec::new();
+    let ov = off.get(&mut tmp, "lt", '<', 434, Some((io.parse_handle, lineno)));
+    if ov < 0.0 {
+        raw.extend(tmp.into_iter().map(|t| (warn_pos, t)));
+        return false;
+    }
+    let cv = cnt.get(&mut tmp, "lt", '<', 434, Some((io.parse_handle, lineno)));
+    raw.extend(tmp.into_iter().map(|t| (warn_pos, t)));
+    if cv < 0.0 {
         return false;
     }
     if count.is_some() {
-        let mut offset = off;
-        if offset > 0 {
-            offset -= i64::from(cnt < 0);
+        // defined($r->{count}) — all comparisons reuse the cached
+        // numified values, so no further warnings fire in this call.
+        let mut offset = ov;
+        if offset > 0.0 {
+            offset -= f64::from(cv < 0.0);
         }
         let start = offset;
         let mut end = offset;
-        if cnt > 0 {
-            end += cnt - 1;
+        if cv > 0.0 {
+            end += cv - 1.0;
         }
-        // $start < @data > $end
-        return (start as i128) < data_count as i128 && (data_count as i128) > end as i128;
+        // `$start < @{$data} > $end` parses as
+        // `$start < (@{$data} > $end)`.
+        return (start < data_count as f64) && ((data_count as f64) > end);
     }
     if o.since.is_none() && o.from.is_none() {
         return false;
@@ -1493,6 +1728,12 @@ fn abort_trigger(
 /// `range` supplies `abort_early` truncation (pass the user's options;
 /// the count=1 default is applied internally).
 pub fn parse_changelog_range(text: &str, range: &RangeOptions) -> ParsedChangelog {
+    parse_changelog_range_io(text, range, IO_FILE)
+}
+
+/// `parse_changelog_range` with explicit filehandle identity for
+/// `<$fh>` diagnostics (see [`IoCtx`]).
+pub fn parse_changelog_range_io(text: &str, range: &RangeOptions, io: IoCtx) -> ParsedChangelog {
     let count = effective_count(range);
     // `while (<$fh>) { chomp }` — split on '\n', drop the trailing
     // empty piece a final newline produces; '\r' is preserved like
@@ -1506,6 +1747,7 @@ pub fn parse_changelog_range(text: &str, range: &RangeOptions) -> ParsedChangelo
         lines.pop();
     }
     let mut warnings: Vec<ParseWarning> = Vec::new();
+    let mut raw_warnings: Vec<(usize, String)> = Vec::new();
     let mut entries: Vec<ChangelogEntry> = Vec::new();
     let mut entry = EntryBuilder::new();
     let mut blanklines: Vec<String> = Vec::new();
@@ -1535,7 +1777,16 @@ pub fn parse_changelog_range(text: &str, range: &RangeOptions) -> ParsedChangelo
                 pushed_versions.push(e.version.clone());
                 entries.push(e);
                 entry = EntryBuilder::new();
-                if abort_trigger(range, count, entries.len(), &pushed_versions) {
+                if abort_early(
+                    range,
+                    count,
+                    entries.len(),
+                    &pushed_versions,
+                    lineno,
+                    io,
+                    &mut raw_warnings,
+                    warnings.len(),
+                ) {
                     break; // `last`
                 }
             }
@@ -1652,6 +1903,8 @@ pub fn parse_changelog_range(text: &str, range: &RangeOptions) -> ParsedChangelo
         entries,
         warnings,
         pre_eof_warnings,
+        raw_warnings,
+        io: IoCtx { last_line, ..io },
     }
 }
 
@@ -1758,6 +2011,10 @@ pub struct Selection {
     /// Fatal `error()` from `version_compare` inside `_sanitize_range`
     /// ("X is not a valid version"). Set instead of completing selection.
     pub fatal: Option<String>,
+    /// Raw perl `warn` diagnostics from `_data_range`'s lazy numification
+    /// of count/offset ("Argument ... isn't numeric ... Changelog.pm
+    /// line N."). Printed verbatim, after `warnings`.
+    pub raw_warnings: Vec<String>,
 }
 
 /// `version_compare($a,$b)`: both sides go through
@@ -1777,6 +2034,12 @@ fn version_cmp_checked(a: &str, b: &str) -> Result<Ordering, String> {
 /// `entries` must be the parser output (already `abort_early`-
 /// truncated when a range was supplied to the parser).
 pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Selection {
+    select_entries_io(entries, opts, IO_FILE)
+}
+
+/// `select_entries` with the parser's [`IoCtx`] so post-parse
+/// numification warnings carry the right `<$fh>` suffix.
+pub fn select_entries_io(entries: &[ChangelogEntry], opts: &RangeOptions, io: IoCtx) -> Selection {
     let mut warnings = Vec::new();
     let count = effective_count(opts);
 
@@ -1790,6 +2053,7 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
             warnings,
             parsed: entries.len(),
             fatal: None,
+            raw_warnings: Vec::new(),
         };
     }
 
@@ -1856,6 +2120,7 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
                             warnings,
                             parsed: entries.len(),
                             fatal: Some(f),
+                            raw_warnings: Vec::new(),
                         };
                     }
                 }
@@ -1891,6 +2156,7 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
                                 warnings,
                                 parsed: entries.len(),
                                 fatal: Some(f),
+                                raw_warnings: Vec::new(),
                             };
                         }
                     }
@@ -1929,6 +2195,7 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
                             warnings,
                             parsed: entries.len(),
                             fatal: Some(f),
+                            raw_warnings: Vec::new(),
                         };
                     }
                 }
@@ -1967,40 +2234,68 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
     }
 
     // ---- _data_range ----
-    let last_idx = data.len() as i64 - 1;
     let mut result: Vec<ChangelogEntry> = Vec::new();
-    if let Some(c) = cnt {
-        let mut off = offset.unwrap_or(0);
-        if off > 0 {
-            off -= i64::from(c < 0);
-        } else if off < 0 {
-            off += last_idx + i64::from(c > 0);
-        } else if c < 0 {
-            off = last_idx;
+    let mut raw_warnings: Vec<String> = Vec::new();
+    if let Some(cnum) = cnt {
+        // Lines 375-397: fresh `my` copies of offset/count — each
+        // warns once at its first numeric comparison.
+        let mut off = NumSv::from_opt(opts.offset_raw.as_deref());
+        let mut cn = match &opts.count_raw {
+            Some(s) => NumSv::strv(s),
+            None => NumSv::clean(cnum as f64),
+        };
+        let last = data.len() as f64 - 1.0;
+        // 379: `if ($offset > 0)` — first numeric use of the offset copy.
+        let post = io.post_handle.map(|h| (h, io.last_line));
+        let ov = off.get(&mut raw_warnings, "gt", '>', 379, post);
+        let mut offset = ov;
+        if ov > 0.0 {
+            // 380: `$offset -= ($count < 0)`
+            let cv = cn.get(&mut raw_warnings, "lt", '<', 380, post);
+            offset -= f64::from(cv < 0.0);
+        } else if ov < 0.0 {
+            // 382: `$offset = $#$data + ($count > 0) + $offset`
+            let cv = cn.get(&mut raw_warnings, "gt", '>', 382, post);
+            offset = last + f64::from(cv > 0.0) + ov;
+        } else {
+            // 384: `$offset = $#$data if $count < 0`
+            let cv = cn.get(&mut raw_warnings, "lt", '<', 384, post);
+            if cv < 0.0 {
+                offset = last;
+            }
         }
-        let mut start = off;
-        let mut end = off;
-        if c < 0 {
-            start += c + 1;
-        } else if c > 0 {
-            end += c - 1;
+        let mut start = offset;
+        let mut end = offset;
+        // 387/388: cached numified values — silent unless this copy
+        // somehow wasn't numified above (unreachable, kept for parity).
+        let cv = cn.get(&mut raw_warnings, "lt", '<', 387, post);
+        if cv < 0.0 {
+            start += cv + 1.0;
         }
-        if start < 0 {
-            start = 0;
+        let cv = cn.get(&mut raw_warnings, "gt", '>', 388, post);
+        if cv > 0.0 {
+            end += cv - 1.0;
         }
-        if start > last_idx || data.is_empty() {
+        if start < 0.0 {
+            start = 0.0;
+        }
+        if start > last || data.is_empty() {
             // empty
         } else {
-            if end > last_idx {
-                end = last_idx;
+            if end > last {
+                end = last;
             }
-            if end < 0 {
+            if end < 0.0 {
                 // empty selection
             } else {
                 if end < start {
                     end = start;
                 }
-                result = data[start as usize..=end as usize].to_vec();
+                let s = start.max(0.0) as usize;
+                let e = end.max(0.0) as usize;
+                if s <= e && s < data.len() {
+                    result = data[s..=e.min(data.len() - 1)].to_vec();
+                }
             }
         }
     } else {
@@ -2033,6 +2328,7 @@ pub fn select_entries(entries: &[ChangelogEntry], opts: &RangeOptions) -> Select
         warnings,
         parsed: entries.len(),
         fatal: None,
+        raw_warnings,
     }
 }
 
