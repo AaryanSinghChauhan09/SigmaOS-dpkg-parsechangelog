@@ -1,13 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
-//! SigmaOS-dpkg-parsechangelog: faithful port of the Debian changelog
-//! parser (`dpkg-parsechangelog` 1.22.x semantics).
+//! SigmaOS-dpkg-parsechangelog: line-oriented changelog parser and formatter.
 //!
-//! The parser mirrors the reference line-oriented state machine:
-//! heading detection, trailer detection, ancient-format delimiter,
-//! comment/RCS skipping, `abort_early` range truncation, and the full
-//! set of `parse_error` diagnostics. Output formats `dpkg` and `rfc822`
-//! reproduce the coalesced/per-entry deb822 controls, including
-//! canonical field order, `drop_empty` semantics, and the `Changes:`
+//! Implements heading detection, trailer detection, ancient-format delimiter,
+//! comment/RCS skipping, `abort_early` range truncation, and structured
+//! `parse_error` diagnostics. Output formats `dpkg` and `rfc822` emit
+//! coalesced/per-entry deb822 controls with canonical field ordering.
 //! multiline encoding.
 
 use std::cmp::Ordering;
