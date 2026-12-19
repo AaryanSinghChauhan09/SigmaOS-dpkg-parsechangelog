@@ -1,6 +1,6 @@
 ---
 name: sigmaos-dpkg-parsechangelog-maintenance
-description: Maintain SigmaOS-dpkg-parsechangelog (system): dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)
+description: "Maintain SigmaOS-dpkg-parsechangelog (system): dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)"
 ---
 
 # SigmaOS-dpkg-parsechangelog Maintenance & Parity Skill
