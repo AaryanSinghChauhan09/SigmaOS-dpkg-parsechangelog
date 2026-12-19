@@ -30,6 +30,8 @@ dpkg-deb -x "$DEB" "$WORK/root"
     || { echo "FAIL: package ships /usr/bin/dpkg-parsechangelog (collides with dpkg-dev)" >&2; exit 1; }
 [ -f "$WORK/root/usr/share/doc/sigmaos-dpkg-parsechangelog/copyright" ] \
     || { echo "FAIL: copyright missing" >&2; exit 1; }
+[ -f "$WORK/root/usr/share/doc/sigmaos-dpkg-parsechangelog/changelog.Debian.gz" ] \
+    || { echo "FAIL: changelog.Debian.gz missing" >&2; exit 1; }
 
 printf 'sigmaos-dpkg-parsechangelog (0.1.0) unstable; urgency=medium\n\n  * test entry.\n\n -- SigmaOS <sigmaos@localhost>  Mon, 01 Jan 2024 00:00:00 +0000\n' \
     > "$WORK/changelog"
