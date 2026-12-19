@@ -11,8 +11,8 @@
 //! read, else the errno left behind — 25 for ENOTTY, 2 for ENOENT).
 
 use sigmaos_dpkg_parsechangelog::{
-    build_output_controls, control_field, parse_changelog_range_io, select_entries_io,
-    show_field_transform, RangeOptions, IO_FILE, IO_PIPE, IO_STDIN,
+    build_output_controls, control_field, filter_distribution, parse_changelog_range_io,
+    select_entries_io, show_field_transform, RangeOptions, IO_FILE, IO_PIPE, IO_STDIN,
 };
 use std::io::Read;
 use std::path::Path;
@@ -123,6 +123,7 @@ struct Opts {
     until: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    distribution: Option<String>,
     all: bool,
     reverse: bool,
 }
@@ -228,6 +229,13 @@ fn parse_args(ex: &mut Exit, prog: &str, args: &[String]) -> Opts {
             "-s" | "--since" | "-v" => o.since = next(&mut i),
             "-t" | "--to" => o.to = next(&mut i),
             "-u" | "--until" => o.until = next(&mut i),
+            "--distribution" => {
+                let value = next(&mut i);
+                if value.as_deref().map(str::is_empty).unwrap_or(true) {
+                    ex.usageerr(prog, "missing distribution");
+                }
+                o.distribution = value;
+            }
             "--all" => o.all = true,
             "-?" | "--help" => {
                 print!("{}", usage_text(prog));
@@ -276,6 +284,8 @@ Parser options:
   -n <number>              ditto.
   -o, --offset <number>    change starting point for --count, counted from
                              the top (or tail if <number> is lower than 0).
+      --distribution <dist>  include only entries targeting <dist>
+                             (SigmaOS extension).
 "#,
         prog
     )
@@ -509,6 +519,17 @@ fn main() {
     }
 
     // range hash: `none defined` → count = 1
+    let range_opts_present = o.since.is_some()
+        || o.until.is_some()
+        || o.from.is_some()
+        || o.to.is_some()
+        || o.count.is_some()
+        || o.offset.is_some()
+        || o.all
+        || o.reverse;
+    // --distribution is a post-selection filter; when it is the only
+    // selector, parse/select the full entry set before filtering.
+    let effective_all = o.all || (o.distribution.is_some() && !range_opts_present);
     let range = RangeOptions {
         since: o.since.clone(),
         until: o.until.clone(),
@@ -518,17 +539,10 @@ fn main() {
         offset: o.offset.as_deref().map(perl_numify),
         count_raw: o.count.clone(),
         offset_raw: o.offset.clone(),
-        all: o.all,
+        all: effective_all,
         reverse: o.reverse,
     };
-    let any_range_opt = range.since.is_some()
-        || range.until.is_some()
-        || range.from.is_some()
-        || range.to.is_some()
-        || range.count.is_some()
-        || range.offset.is_some()
-        || range.all
-        || range.reverse;
+    let any_range_opt = range_opts_present || o.distribution.is_some();
     let range = RangeOptions {
         count: if any_range_opt { range.count } else { Some(1) },
         ..range
@@ -591,7 +605,12 @@ fn main() {
         eprintln!("{}", w);
     }
 
-    let controls = build_output_controls(&sel.entries, rfc822_out);
+    let mut selected_entries = sel.entries;
+    if let Some(distribution) = &o.distribution {
+        selected_entries = filter_distribution(&selected_entries, distribution);
+    }
+
+    let controls = build_output_controls(&selected_entries, rfc822_out);
     let mut transfer_warnings = Vec::new();
     for c in &controls {
         for w in &c.warnings {

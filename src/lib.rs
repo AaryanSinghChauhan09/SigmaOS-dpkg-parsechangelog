@@ -2330,6 +2330,23 @@ pub fn select_entries_io(entries: &[ChangelogEntry], opts: &RangeOptions, io: Io
     }
 }
 
+/// SigmaOS `--distribution` filter: an entry matches when any whitespace-
+/// separated token in its heading distributions equals any requested token.
+pub fn entry_matches_distribution(entry: &ChangelogEntry, wanted: &str) -> bool {
+    wanted
+        .split_whitespace()
+        .any(|w| entry.distribution.split_whitespace().any(|d| d == w))
+}
+
+/// Filter selected entries by target distribution, preserving order.
+pub fn filter_distribution(entries: &[ChangelogEntry], wanted: &str) -> Vec<ChangelogEntry> {
+    entries
+        .iter()
+        .filter(|e| entry_matches_distribution(e, wanted))
+        .cloned()
+        .collect()
+}
+
 // ======================= deb822 output ==============================
 
 /// Urgency rank per real `$URGENCIES`; anything else ranks -1.
@@ -3052,5 +3069,20 @@ mod tests {
         let v = changes_value(&p.entries[..1]);
         assert!(v.starts_with('\n'));
         assert!(v.contains("hello (1.0-1) unstable; urgency=medium"));
+    }
+
+    #[test]
+    fn arrange_distribution_filter_assert_matches() {
+        let p = parse_changelog(SAMPLE);
+        let filtered = filter_distribution(&p.entries, "unstable");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].version, "1.0-1");
+
+        let filtered = filter_distribution(&p.entries, "oldstable unstable");
+        assert_eq!(filtered.len(), 2);
+
+        let filtered = filter_distribution(&p.entries, "sid");
+        assert!(filtered.is_empty());
+        assert!(!entry_matches_distribution(&p.entries[0], ""));
     }
 }

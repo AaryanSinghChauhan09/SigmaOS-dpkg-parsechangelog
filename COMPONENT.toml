@@ -12,5 +12,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test + 38-case differential vs dpkg-parsechangelog 1.22.6ubuntu6.6 (38/38 PASS)"
-next_milestone = "--distribution filter; remaining perl-hash-order edge cases in diagnostics"
+test_evidence = "cargo test + 38-case differential vs dpkg-parsechangelog 1.22.6ubuntu6.6 (38/38 PASS); --distribution filter unit + CLI coverage"
+next_milestone = "remaining perl-hash-order edge cases in diagnostics"
