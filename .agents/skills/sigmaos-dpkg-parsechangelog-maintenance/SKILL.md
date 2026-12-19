@@ -14,7 +14,7 @@ Use this skill whenever modifying `SigmaOS-dpkg-parsechangelog` code, manifests,
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
 - **Provides:** `dpkg-parsechangelog`, `sigmaos-dpkg-parsechangelog`
 - **Depends On:** None declared
-- **Test Evidence:** cargo test + 38-case differential vs dpkg-parsechangelog 1.22.6ubuntu6.6 (38/38 PASS); --distribution filter unit + CLI coverage
+- **Test Evidence:** cargo test + 38-case differential vs dpkg-parsechangelog 1.22.6ubuntu6.6 (38/38 PASS); --distribution filter unit + CLI coverage; `tests/build-deb.sh` green — installs as `/usr/bin/sigmaos-dpkg-parsechangelog` (never `/usr/bin/dpkg-parsechangelog`, dpkg-dev collision)
 - **Next Milestone:** remaining perl-hash-order edge cases in diagnostics
 
 ## 2. Source of Truth

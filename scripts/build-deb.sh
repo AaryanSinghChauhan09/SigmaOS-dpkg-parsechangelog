@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# build-deb.sh — build sigmaos-dpkg-parsechangelog and pack a Debian
+# binary .deb for the SigmaOS Debian overlay.
+#
+# The binary ships as /usr/bin/sigmaos-dpkg-parsechangelog — NOT
+# /usr/bin/dpkg-parsechangelog — so it cannot collide with the
+# dpkg-dev package in the Debian archive.
+#
+# Usage: build-deb.sh [--debug] [--output=DIR] [--version=VER]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PROFILE="release"
+OUT="${ROOT}/dist"
+DEB_VERSION="${SIGMAOS_PARSECHANGELOG_DEB_VERSION:-}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug) PROFILE="debug" ;;
+        --output=*) OUT="${1#--output=}" ;;
+        --output) shift; OUT="${1:?--output requires an argument}" ;;
+        --version=*) DEB_VERSION="${1#--version=}" ;;
+        --version) shift; DEB_VERSION="${1:?--version requires an argument}" ;;
+        -h|--help)
+            echo "usage: build-deb.sh [--debug] [--output=DIR] [--version=VER]"
+            exit 0
+            ;;
+        *) echo "build-deb: unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+if [[ -z "$DEB_VERSION" ]]; then
+    PKG_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+    DEB_VERSION="${PKG_VERSION}-1"
+fi
+
+if command -v dpkg >/dev/null 2>&1; then
+    ARCH="$(dpkg --print-architecture)"
+else
+    ARCH="$(uname -m)"
+fi
+
+cargo build --locked --profile "$PROFILE"
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "${STAGE}/DEBIAN" \
+         "${STAGE}/usr/bin" \
+         "${STAGE}/usr/share/doc/sigmaos-dpkg-parsechangelog"
+install -m 755 "target/${PROFILE}/dpkg-parsechangelog" \
+        "${STAGE}/usr/bin/sigmaos-dpkg-parsechangelog"
+install -m 644 debian/copyright \
+        "${STAGE}/usr/share/doc/sigmaos-dpkg-parsechangelog/copyright"
+
+cat > "${STAGE}/DEBIAN/control" <<EOF
+Package: sigmaos-dpkg-parsechangelog
+Version: ${DEB_VERSION}
+Architecture: ${ARCH}
+Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
+Section: utils
+Priority: optional
+Depends: libc6
+Description: SigmaOS dpkg-parsechangelog-compatible changelog parser
+ sigmaos-dpkg-parsechangelog parses Debian debian/changelog files and
+ emits deb822 or JSON output, with entry selection by distribution,
+ version, and range filters.
+EOF
+
+mkdir -p "$OUT"
+DEB="${OUT}/sigmaos-dpkg-parsechangelog_${DEB_VERSION}_${ARCH}.deb"
+dpkg-deb --build --root-owner-group "$STAGE" "$DEB" >/dev/null
+echo "$DEB"
