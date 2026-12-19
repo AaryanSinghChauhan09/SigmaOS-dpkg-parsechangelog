@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
-//! dpkg-parsechangelog — faithful port of Debian's tool (dpkg 1.22.x).
+//! dpkg-parsechangelog — SigmaOS changelog parser.
 //!
 //! Mirrors the reference script: option normalization, `-l/-F/-S/-c/-n/
 //! -o/-s/-v/-u/-f/-t/-L/--all/--reverse/--format/--help/--version`,
@@ -17,7 +18,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{exit, Command, Stdio};
 
-const PROGVERSION: &str = "1.22.6";
+const PROGVERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_FILE: &str = "debian/changelog";
 
 fn progname() -> String {
@@ -233,9 +234,9 @@ fn parse_args(ex: &mut Exit, prog: &str, args: &[String]) -> Opts {
                 exit(0);
             }
             "--version" => {
-                println!("Debian {} version {}.", prog, PROGVERSION);
+                println!("SigmaOS {} version {}.", prog, PROGVERSION);
                 println!();
-                println!("This is free software; see the GNU General Public License version 2 or");
+                println!("This is free software; see the GNU General Public License version 3 or");
                 println!("later for copying conditions. There is NO warranty.");
                 exit(0);
             }
