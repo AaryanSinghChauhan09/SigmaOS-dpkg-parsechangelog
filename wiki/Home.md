@@ -1,6 +1,18 @@
-# SigmaOS-dpkg-parsechangelog
-SigmaOS component. GPL-3.0-or-later. Rolling release.
-No unsafe code. AAA tests. No secrets in code.
+# SigmaOS-dpkg-parsechangelog Wiki
+
+Welcome to the SigmaOS-dpkg-parsechangelog documentation.
+
+dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output).
+
+## Pages
+
+- [dpkg-parsechangelog_Wiki](dpkg-parsechangelog_Wiki.md)
+
+## Quick links
+
+- [README](../README.md) — quick-start and usage
+- [COMPONENT.toml](../COMPONENT.toml) — SigmaOS component metadata
+- [STATUS.md](../STATUS.md) — component status and agent notes
 
 ## Debian-track readiness
 
