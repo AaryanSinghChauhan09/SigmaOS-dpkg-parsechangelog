@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  dpkg-parsechangelog  sigmaos-dpkg-parsechangelog
+- Provides:  `dpkg-parsechangelog`, `sigmaos-dpkg-parsechangelog`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
