@@ -6,7 +6,7 @@ dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)
 
 SigmaOS-dpkg-parsechangelog is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `dpkg-parsechangelog` `sigmaos-dpkg-parsechangelog`
+**Provides:** `dpkg-parsechangelog`, `sigmaos-dpkg-parsechangelog`
 
 **Depends on:** (none)
 
