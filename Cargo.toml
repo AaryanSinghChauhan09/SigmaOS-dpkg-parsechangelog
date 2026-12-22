@@ -3,7 +3,7 @@ name = "sigmaos-dpkg-parsechangelog"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "dpkg-parsechangelog-compatible Debian changelog parser"
+description = "dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)"
 
 [lib]
 name = "sigmaos_dpkg_parsechangelog"
