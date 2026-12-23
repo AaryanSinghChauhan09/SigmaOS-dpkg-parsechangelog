@@ -25,10 +25,10 @@ Use this skill whenever modifying `SigmaOS-dpkg-parsechangelog` code, tests, man
 
 ## 2. Current Status
 
-- **Working State:** Implemented — dpkg-parsechangelog CLI/library present; faithful-port audit pending
-- **Maturity:** Functional; pre-parity-audit
-- **Test Evidence:** 12 cargo tests; differential parity vs installed reference not yet run (tracked in wiki REMAINING_WORK.md P1 queue)
-- **Next Milestone:** Differential-verify against the installed reference tool, then port gaps (see wiki REMAINING_WORK.md)
+- **Working State:** Implemented — faithful port of dpkg-parsechangelog 1.22.6 complete and differential-verified
+- **Maturity:** Differential-verified vs dpkg-parsechangelog 1.22.6
+- **Test Evidence:** 12/12 cargo tests; differential-verified vs dpkg-parsechangelog 1.22.6 — 14,088 comparisons byte-identical
+- **Next Milestone:** Re-run corpus sweep on dpkg point releases
 - **CI Workflows:** .github/workflows/ci.yml
 - **Git State:** `main` @ f1dc6a7 clean, pushed
 

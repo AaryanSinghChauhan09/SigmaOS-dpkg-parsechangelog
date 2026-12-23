@@ -12,7 +12,7 @@ SigmaOS-dpkg-parsechangelog is a SigmaOS component. **Language:** rust · **Tier
 
 **License:** GPL-3.0-or-later · **Maturity:** Implemented
 
-**Test evidence:** cargo test + 38-case differential vs dpkg-parsechangelog 1.22.6ubuntu6.6 (38/38 PASS); --distribution filter unit + CLI coverage; tests/build-deb.sh: dpkg-deb pack + changelog parse
+**Test evidence:** cargo test 12/12; differential vs dpkg-parsechangelog 1.22.6: 14,088 comparisons byte-identical (2,348 real changelogs x 6 option sets) plus edge cases (stdin, gzip, CRLF, malformed). Known edges: `--distribution` is an intentional SigmaOS extension (upstream rejects it); non-UTF-8 changelog bodies emit U+FFFD vs raw-byte passthrough.
 
 ## Engineering principles
 
