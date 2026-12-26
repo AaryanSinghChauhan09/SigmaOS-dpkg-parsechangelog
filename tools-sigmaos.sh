@@ -2,7 +2,7 @@
 # tools-sigmaos.sh - Interconnect tool for SigmaOS component
 set -eu
 cmd="${1:-info}"
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 case "$cmd" in
   info) echo "dpkg-parsechangelog: Debian changelog parser (JSON/deb822)" ;;
   test) cargo test --offline ;;
