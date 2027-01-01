@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-parsechangelog
 - **Description:** dpkg-parsechangelog-compatible Debian changelog parser (JSON/deb822 output)
-- **Implementation:** Rust — 3 source file(s), ~3869 LOC + 3 shell script(s), ~145 LOC
+- **Implementation:** Rust — 3 source file(s), ~3869 LOC + 3 shell script(s), ~188 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** skills: add 10-distro parity benchmarks (2026-12-24)
+- **Last commit:** build-deb.sh: SIGMAOS_DEB_ARCH cross-arch support (arm64/armhf/riscv64) (2027-01-01)
 - **Working tree:** clean
 
 ## Connection status
