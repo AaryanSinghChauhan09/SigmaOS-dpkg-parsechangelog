@@ -1,12 +1,14 @@
 ## SigmaOS-dpkg-parsechangelog
 
-- [Home](Home.md) — component overview & quick start
-- [Packaging](Packaging.md) — Debian-inspired packaging & QA
-- [Testing](Testing.md) — autopkgtest/piuparts-inspired verification
-- [Security](Security.md) — security & git hygiene
-- [Reproducible-Builds](Reproducible-Builds.md) — SOURCE_DATE_EPOCH deterministic builds
-- [Compatibility-Matrix](Compatibility-Matrix.md) — Debian field ↔ SigmaOS equivalents
-- [Regression-matrix](Regression-matrix.md) — Debian point-release regression results
+- [Home](Home.md)
+- [Compatibility-Matrix](Compatibility-Matrix.md) — Compatibility matrix — Debian field ↔ SigmaOS equivalent
+- [dpkg-parsechangelog_Wiki](dpkg-parsechangelog_Wiki.md) — SigmaOS-dpkg-parsechangelog Component Wiki
+- [Packaging](Packaging.md) — Packaging — Debian-inspired QA & `.deb` publishing
+- [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-dpkg-parsechangelog — Regression Matrix
+- [Reproducible-Builds](Reproducible-Builds.md) — Reproducible builds — SOURCE_DATE_EPOCH & deterministic output
+- [Security](Security.md) — Security — Debian security-team-inspired hygiene
+- [SIGMAOS-DPKG-PARSECHANGELOG_Wiki](SIGMAOS-DPKG-PARSECHANGELOG_Wiki.md) — SigmaOS-SigmaOS-dpkg-parsechangelog Component Wiki
+- [Testing](Testing.md) — Testing — autopkgtest/piuparts/sbuild-inspired verification
 
 ## Fleet
 

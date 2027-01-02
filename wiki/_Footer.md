@@ -1,0 +1,1 @@
+**SigmaOS-dpkg-parsechangelog** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelog) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelog/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
