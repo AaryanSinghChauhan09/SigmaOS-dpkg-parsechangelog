@@ -54,4 +54,4 @@ Export `SOURCE_DATE_EPOCH` and emit deterministic output so package-verification
 - [Reproducible-Builds](Reproducible-Builds.md) — deterministic builds
 - [Compatibility-Matrix](Compatibility-Matrix.md) — field-by-field Debian ↔ SigmaOS mapping
 - [Regression-matrix](Regression-matrix.md) — regression results
-- [Debian-Edition-And-Packaging-Guide](https://github.com/AaryanSinghChauhan09/SigmaOS.wiki/wiki/Debian-Edition-And-Packaging-Guide)
+- [Debian-Edition-And-Packaging-Guide](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki/Debian-Edition-And-Packaging-Guide)
