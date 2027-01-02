@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [Compatibility-Matrix](Compatibility-Matrix.md) — Compatibility matrix — Debian field ↔ SigmaOS equivalent
+- [Development-Plan](Development-Plan.md) — SigmaOS-dpkg-parsechangelog — Development Plan
 - [dpkg-parsechangelog_Wiki](dpkg-parsechangelog_Wiki.md) — SigmaOS-dpkg-parsechangelog Component Wiki
 - [Packaging](Packaging.md) — Packaging — Debian-inspired QA & `.deb` publishing
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-dpkg-parsechangelog — Regression Matrix
